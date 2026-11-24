@@ -87,4 +87,4 @@ Un solo punto d'ingresso: `alephprint.build(capture, Params, out, log)`. CLI, in
 - L'eseguibile è stato provato solo su questo computer (Windows 11), che ha anche Python installato: manca la prova su una macchina pulita.
 - Le incisioni (0,16–0,32 mm) si vedono poco nell'anteprima.
 - La finestra di scelta della cartella (tkinter, processo a parte) è verificata fino all'apertura, non con una scelta reale.
-- Il progetto non è ancora un repository git e non ha README né test.
+- Repository git locale, senza remoto. Non ci sono README né test.
