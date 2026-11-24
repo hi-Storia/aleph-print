@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aleph Print</title>
+<style>
+:root { --bg: #f4f3ef; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a65; --line: #dcdad3; --accent: #b4532a; --accent-ink: #ffffff;
+        --ok: #2f7d4f; --bad: #b3261e; --view: #e9e7e1; --model: #d2d0c8; --model2: #c3c8cf; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #18181a; --panel: #212124; --ink: #ecebe7; --muted: #9c9b96; --line: #36363a; --accent: #e07a4d; --accent-ink: #18181a;
+          --ok: #6cc48d; --bad: #f2867f; --view: #121214; --model: #c9c7bf; --model2: #aab3bf; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; display: grid; grid-template-columns: 340px 1fr; }
+aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+h1 { font-size: 17px; margin: 0; letter-spacing: .01em; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 6px; font-weight: 600; }
+section { border-top: 1px solid var(--line); padding-top: 12px; }
+label { display: block; }
+.row { display: grid; grid-template-columns: 1fr 96px; align-items: center; gap: 8px; margin: 6px 0; }
+.check { display: grid; grid-template-columns: 18px 1fr 96px; align-items: center; gap: 8px; margin: 6px 0; }
+.check.plain { grid-template-columns: 18px 1fr; }
+.hint { color: var(--muted); font-size: 12px; margin: 2px 0 0; }
+input[type=number], input[type=text] { width: 100%; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); font: inherit; }
+input[type=number] { text-align: right; font-variant-numeric: tabular-nums; }
+input:disabled { opacity: .45; }
+input[type=checkbox], input[type=radio] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+.unit { position: relative; }
+.unit input { padding-right: 30px; }
+.unit span { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 12px; pointer-events: none; }
+button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; padding: 9px 12px; width: 100%; }
+button:disabled { opacity: .55; cursor: default; }
+.capture { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
+.capture button:first-of-type { grid-column: 1 / -1; text-align: left; }
+button.primary.stop { background: var(--panel); color: var(--bad); border-color: var(--bad); }
+#busy { position: absolute; inset: 0; display: grid; place-items: center; background: color-mix(in srgb, var(--view) 78%, transparent); z-index: 2; }
+#busy .card { width: min(420px, 86%); padding: 20px 22px; text-align: center; box-shadow: 0 8px 30px rgb(0 0 0 / .18); }
+.spinner { width: 34px; height: 34px; margin: 0 auto 12px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+#busyTitle { font-size: 16px; font-weight: 600; margin: 0 0 2px; }
+#stage { margin: 0 0 12px; min-height: 21px; }
+.track { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+#bar { height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .4s; }
+#bar.unknown { width: 35%; animation: slide 1.4s ease-in-out infinite alternate; transition: none; }
+@keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
+#elapsed { font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .spinner, #bar.unknown { animation-duration: 6s; } }
+details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+#status { font-size: 13px; min-height: 20px; }
+#status.error { color: var(--bad); }
+pre { margin: 6px 0 0; max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, Consolas, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 6px; white-space: pre-wrap; word-break: break-word; }
+main { position: relative; background: var(--view); min-width: 0; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+.bar { position: absolute; left: 12px; right: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; pointer-events: none; }
+.bar > * { pointer-events: auto; }
+.bar.top { top: 12px; }
+.bar.bottom { bottom: 12px; align-items: flex-end; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+select { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); max-width: 320px; }
+#info { font-size: 12.5px; display: grid; grid-template-columns: auto auto; gap: 1px 14px; }
+#info b { font-weight: 600; font-variant-numeric: tabular-nums; }
+#info .k { color: var(--muted); }
+#tiles { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; max-width: 60%; justify-content: flex-end; }
+#tiles a { text-decoration: none; color: var(--ink); font-size: 12.5px; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 5px; }
+.dot.bad { background: var(--bad); }
+#empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); text-align: center; padding: 24px; pointer-events: none; }
+.inline { display: flex; gap: 8px; align-items: center; font-size: 12.5px; }
+@media (max-width: 760px) { body { grid-template-columns: 1fr; grid-template-rows: auto 70vh; } aside { border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Aleph Print</h1>
+  <div>
+    <h2>Cattura Aleph</h2>
+    <div class="capture">
+      <button id="browse">Scegli la cartella della cattura …</button>
+      <input type="text" id="capture" placeholder="oppure incolla il percorso" spellcheck="false" title="Cartella con mesh.glb e map.osm"><button id="openCapture">Apri</button>
+    </div>
+  </div>
+
+  <section>
+    <h2>Stampa</h2>
+    <label class="row">Larghezza del modello <span class="unit"><input type="number" id="width_mm" min="20" step="10"><span>mm</span></span></label>
+    <label class="row">Ugello <span class="unit"><input type="number" id="nozzle" min="0.1" step="0.05"><span>mm</span></span></label>
+    <label class="row">Piatto (larghezza x profondità) <input type="text" id="bed" spellcheck="false"></label>
+  </section>
+
+  <section>
+    <h2>Pezzi</h2>
+    <label class="check plain"><input type="radio" name="split" value="auto"> <span>Diviso in piastrelle che entrano nel piatto</span></label>
+    <label class="check plain"><input type="radio" name="split" value="none"> <span>Pezzo unico <span class="hint">(se più grande del piatto va tagliato nello slicer)</span></span></label>
+  </section>
+
+  <section>
+    <h2>Incisioni nel terreno</h2>
+    <div class="check"><input type="checkbox" id="roads_on"><label for="roads_on">Strade</label><span class="unit"><input type="number" id="roads_mm" min="0.04" step="0.04"><span>mm</span></span></div>
+    <div class="check"><input type="checkbox" id="paths_on"><label for="paths_on">Vialetti, percorsi pedonali, ciclabili, scale</label><span class="unit"><input type="number" id="paths_mm" min="0.04" step="0.04"><span>mm</span></span></div>
+    <div class="check"><input type="checkbox" id="sidewalks_on"><label for="sidewalks_on">Marciapiedi</label><span class="unit"><input type="number" id="sidewalks_mm" min="0.04" step="0.04"><span>mm</span></span></div>
+    <p class="hint">Profondità nella stampa: usa un multiplo dell'altezza di strato. I marciapiedi sono solo quelli disegnati in OpenStreetMap.</p>
+  </section>
+
+  <section>
+    <h2>Alberi</h2>
+    <label class="check plain"><input type="checkbox" id="trees"> <span>Tronchi degli alberi</span></label>
+  </section>
+
+  <section>
+    <details>
+      <summary>Avanzate</summary>
+      <label class="row">Spessore minimo della base <span class="unit"><input type="number" id="base_mm" min="0.4" step="0.2"><span>mm</span></span></label>
+      <label class="row">Margine libero sul piatto <span class="unit"><input type="number" id="margin_mm" min="0" step="1"><span>mm</span></span></label>
+      <label style="margin-top:6px">Larghezze delle strade in metri <input type="text" id="road_widths" placeholder="residential=5,footway=1.5" spellcheck="false"></label>
+    </details>
+  </section>
+
+  <section>
+    <button class="primary" id="build">Genera modello</button>
+    <p id="status"></p>
+    <details id="logBox"><summary>Dettagli del calcolo</summary><pre id="log"></pre></details>
+  </section>
+</aside>
+
+<main>
+  <canvas id="view"></canvas>
+  <div id="empty">Apri una cattura e genera un modello per vedere l'anteprima.</div>
+  <div id="busy" hidden>
+    <div class="card" role="status" aria-live="polite">
+      <div class="spinner"></div>
+      <p id="busyTitle">Sto generando il modello</p>
+      <p id="stage"></p>
+      <div class="track"><div id="bar"></div></div>
+      <p class="hint" style="margin-top:10px">Tempo trascorso <span id="elapsed">0:00</span>. Con una larghezza o un ugello nuovi servono alcuni minuti; cambiando solo le altre opzioni, meno di uno. Puoi lasciare aperta la pagina.</p>
+    </div>
+  </div>
+  <div class="bar top">
+    <select id="runs" title="Modelli già generati" hidden></select>
+    <label class="card inline" id="explodeBox" hidden><input type="checkbox" id="explode"> Separa i pezzi</label>
+    <button id="fit" hidden>Inquadra</button>
+    <button id="openFolder" hidden>Apri cartella degli STL</button>
+  </div>
+  <div class="bar bottom">
+    <div class="card" id="info" hidden></div>
+    <div id="tiles"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const NUMBERS = ["width_mm", "nozzle", "base_mm", "margin_mm"], TEXTS = ["bed", "road_widths"], WAYS = ["roads", "paths", "sidewalks"];
+const WAY_DEPTH = {roads: 0.32, paths: 0.16, sidewalks: 0.16};
+let current = null, running = false, shownCapture;
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+function fillForm(p) {
+  for (const k of NUMBERS) if (k in p) $(k).value = p[k];
+  for (const k of TEXTS) if (k in p) $(k).value = p[k];
+  for (const k of WAYS) {
+    const v = p[k + "_mm"] ?? 0;
+    $(k + "_on").checked = v > 0;
+    $(k + "_mm").value = v > 0 ? v : WAY_DEPTH[k];
+    $(k + "_mm").disabled = !(v > 0);
+  }
+  $("trees").checked = (p.trees ?? "trunks") === "trunks";
+  for (const r of document.getElementsByName("split")) r.checked = r.value === (p.split ?? "auto");
+}
+
+function readForm() {
+  const p = {reuse: true};
+  for (const k of NUMBERS) p[k] = Number($(k).value);
+  for (const k of TEXTS) p[k] = $(k).value.trim();
+  for (const k of WAYS) p[k + "_mm"] = $(k + "_on").checked ? Number($(k + "_mm").value) : 0;
+  p.trees = $("trees").checked ? "trunks" : "none";
+  p.split = [...document.getElementsByName("split")].find(r => r.checked).value;
+  return p;
+}
+
+for (const k of WAYS) $(k + "_on").addEventListener("change", e => { $(k + "_mm").disabled = !e.target.checked; });
+
+function setStatus(text, error) { $("status").textContent = text; $("status").className = error ? "error" : ""; }
+
+function showState(s) {
+  if (shownCapture !== s.capture) { shownCapture = s.capture; $("capture").value = s.capture || ""; }
+  running = s.running;
+  $("build").disabled = !s.capture || s.cancelling;
+  $("build").textContent = s.cancelling ? "Interrompo …" : s.running ? "Interrompi" : "Genera modello";
+  $("build").classList.toggle("stop", s.running);
+  for (const id of ["browse", "openCapture", "capture", "runs"]) $(id).disabled = s.running;
+  $("busy").hidden = !s.running;
+  document.title = s.running ? (s.fraction == null ? "… " : Math.round(s.fraction * 100) + "% ") + "Aleph Print" : "Aleph Print";
+  if (s.running) {
+    $("busyTitle").textContent = s.cancelling ? "Interrompo il calcolo" : "Sto generando il modello";
+    $("stage").textContent = s.cancelling ? "Un attimo" : s.stage;
+    $("bar").classList.toggle("unknown", s.fraction == null);
+    $("bar").style.width = s.fraction == null ? "" : Math.max(2, s.fraction * 100) + "%";
+    $("elapsed").textContent = Math.floor(s.seconds / 60) + ":" + String(s.seconds % 60).padStart(2, "0");
+  }
+  $("log").textContent = s.log.join("\n");
+  $("log").scrollTop = $("log").scrollHeight;
+  const runs = $("runs");
+  const names = s.runs.join("|");
+  if (runs.dataset.names !== names) {
+    runs.dataset.names = names;
+    runs.innerHTML = s.runs.map(n => `<option value="${n}">${n.replace("print_", "")}</option>`).join("");
+    if (current) runs.value = current.name;
+  }
+  runs.hidden = !s.runs.length;
+  if (s.running) setStatus("Calcolo in corso: attendi …");
+}
+
+// Follows the server for as long as the page is open, so that every tab shows a build started anywhere.
+async function watch(was) {
+  for (;;) {
+    await new Promise(r => setTimeout(r, was ? 1000 : 3000));
+    try {
+      const s = await api("/api/state");
+      showState(s);
+      if (was && !s.running) {
+        if (s.error) setStatus("Errore: " + s.error, true);
+        else if (s.cancelled) setStatus("Calcolo interrotto.");
+        else if (s.last) { await loadRun(s.last); setStatus("Modello pronto."); }
+      }
+      was = s.running;
+    } catch (e) { setStatus("Il programma non risponde: forse è stato chiuso.", true); }
+  }
+}
+
+$("build").addEventListener("click", async () => {
+  try {
+    if (running) return showState(await api("/api/cancel", {}));
+    showState(await api("/api/build", readForm()));
+  } catch (e) { setStatus(e.message, true); }
+});
+async function openCapture(request) {
+  try {
+    const before = $("capture").value;
+    const s = await request;
+    showState(s);
+    $("capture").value = s.capture || "";
+    if ((s.capture || "") === before && current) return;  // dialog closed without choosing
+    setStatus("");
+    clearModel();
+    if (s.runs.length) await loadRun(s.runs[0], true);
+  } catch (e) { setStatus(e.message, true); }
+}
+$("openCapture").addEventListener("click", () => openCapture(api("/api/capture", {path: $("capture").value})));
+$("browse").addEventListener("click", () => { setStatus("Scegli la cartella nella finestra che si è aperta …"); openCapture(api("/api/browse", {})).then(() => { if ($("status").textContent.startsWith("Scegli")) setStatus(""); }); });
+$("capture").addEventListener("keydown", e => { if (e.key === "Enter") $("openCapture").click(); });
+$("runs").addEventListener("change", e => loadRun(e.target.value, true));
+$("openFolder").addEventListener("click", () => current && api("/api/open", {name: current.name}).catch(e => setStatus(e.message, true)));
+$("explode").addEventListener("change", () => { layout(); fit(); });
+$("fit").addEventListener("click", fit);
+
+// ---- 3D preview: plain WebGL2, flat shading from screen-space derivatives (the STL needs no normals) ----------------
+const canvas = $("view"), gl = canvas.getContext("webgl2", {antialias: true});
+let program, uni = {}, tiles = [], cam = {target: [0, 0, 0], dist: 500, az: -0.6, el: 0.75}, dirty = false;
+const FOV = 35 * Math.PI / 180;
+
+if (gl) {
+  const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, `#version 300 es
+    in vec3 p; uniform mat4 P, V; uniform vec3 off; out vec3 vp;
+    void main() { vec4 q = V * vec4(p + off, 1.0); vp = q.xyz; gl_Position = P * q; }`));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; in vec3 vp; uniform vec3 color; out vec4 o;
+    void main() {
+      vec3 n = normalize(cross(dFdx(vp), dFdy(vp)));
+      if (n.z < 0.0) n = -n;
+      float d = 0.30 + 0.62 * max(dot(n, normalize(vec3(0.45, 0.55, 0.70))), 0.0) + 0.10 * n.z;
+      o = vec4(color * d, 1.0);
+    }`));
+  gl.bindAttribLocation(program, 0, "p");
+  gl.linkProgram(program);
+  for (const name of ["P", "V", "off", "color"]) uni[name] = gl.getUniformLocation(program, name);
+  gl.enable(gl.DEPTH_TEST);
+} else $("empty").textContent = "Questo browser non supporta WebGL2: l'anteprima 3D non è disponibile.";
+
+function cssColor(name) {
+  const m = getComputedStyle(document.documentElement).getPropertyValue(name).trim().match(/^#(..)(..)(..)$/);
+  return m ? m.slice(1).map(h => parseInt(h, 16) / 255) : [.8, .8, .8];
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const unit = a => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+function camera() {
+  const c = Math.cos(cam.el);
+  const eye = [cam.target[0] + cam.dist * c * Math.sin(cam.az), cam.target[1] - cam.dist * c * Math.cos(cam.az), cam.target[2] + cam.dist * Math.sin(cam.el)];
+  const f = unit(sub(cam.target, eye)), s = unit(cross(f, [0, 0, 1])), u = cross(s, f);
+  return {eye, f, s, u};
+}
+
+function draw() {
+  dirty = false;
+  if (!gl) return;
+  const w = Math.round(canvas.clientWidth * devicePixelRatio), h = Math.round(canvas.clientHeight * devicePixelRatio);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+  const bg = cssColor("--view");
+  gl.clearColor(bg[0], bg[1], bg[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!tiles.length) return;
+  const {eye, f, s, u} = camera();
+  const near = cam.dist / 50, far = cam.dist * 20, t = 1 / Math.tan(FOV / 2);
+  gl.useProgram(program);
+  gl.uniformMatrix4fv(uni.P, false, [t / (w / h), 0, 0, 0, 0, t, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
+  gl.uniformMatrix4fv(uni.V, false, [s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0, -dot(s, eye), -dot(u, eye), dot(f, eye), 1]);
+  const colors = [cssColor("--model"), cssColor("--model2")];
+  for (const tile of tiles) {
+    gl.uniform3fv(uni.off, tile.at);
+    gl.uniform3fv(uni.color, colors[(tile.col + tile.row) % 2]);
+    gl.bindVertexArray(tile.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, tile.count);
+  }
+}
+function redraw() { if (!dirty) { dirty = true; requestAnimationFrame(draw); } }
+new ResizeObserver(redraw).observe(canvas);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw);
+
+function clearModel() {
+  for (const tile of tiles) { gl.deleteVertexArray(tile.vao); gl.deleteBuffer(tile.buffer); }
+  tiles = []; current = null;
+  for (const id of ["info", "explodeBox", "fit", "openFolder"]) $(id).hidden = true;
+  $("tiles").innerHTML = "";
+  $("empty").hidden = false;
+  redraw();
+}
+
+function layout() {
+  const gap = $("explode").checked ? 12 : 0;
+  for (const tile of tiles) tile.at = [tile.offset[0] + tile.col * gap, tile.offset[1] + tile.row * gap, 0];
+  redraw();
+}
+
+function fit() {
+  if (!tiles.length) return;
+  const x1 = Math.max(...tiles.map(t => t.at[0] + t.size[0])), y1 = Math.max(...tiles.map(t => t.at[1] + t.size[1]));
+  cam.target = [x1 / 2, y1 / 2, 0];
+  cam.dist = 1.35 * Math.max(x1 * canvas.clientHeight / Math.max(canvas.clientWidth, 1), y1) / (2 * Math.tan(FOV / 2));
+  redraw();
+}
+
+async function loadRun(name, fill) {
+  try {
+    const run = await api("/api/run?name=" + encodeURIComponent(name));
+    if (fill) fillForm(run.summary.params);
+    setStatus("Carico l'anteprima …");
+    const loaded = gl ? await Promise.all(run.tiles.map(async tile => {
+      const data = new DataView(await (await fetch(`/stl/${encodeURIComponent(name)}/${tile.name}.stl`)).arrayBuffer());
+      const n = data.getUint32(80, true), pos = new Float32Array(n * 9);
+      for (let i = 0, o = 96; i < n; i++, o += 50) for (let j = 0; j < 9; j++) pos[i * 9 + j] = data.getFloat32(o + j * 4, true);
+      return pos;
+    })) : [];
+    clearModel();
+    current = run;
+    const xs = [...new Set(run.tiles.map(t => Math.round(t.offset[0])))].sort((a, b) => a - b);
+    const ys = [...new Set(run.tiles.map(t => Math.round(t.offset[1])))].sort((a, b) => a - b);
+    loaded.forEach((pos, i) => {
+      const tile = run.tiles[i], vao = gl.createVertexArray(), buffer = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      tiles.push({vao, buffer, count: pos.length / 3, offset: tile.offset, size: tile.size_mm,
+                  col: xs.indexOf(Math.round(tile.offset[0])), row: ys.indexOf(Math.round(tile.offset[1]))});
+    });
+    showRun(run);
+    layout();
+    fit();
+    setStatus("");
+  } catch (e) { setStatus(e.message, true); }
+}
+
+function showRun(run) {
+  const s = run.summary, good = t => !t.open_edges && !t.overshared_edges && !t.misoriented_edges && t.valid_solid_after_weld;
+  const bad = run.tiles.filter(t => !good(t)).length;
+  const height = Math.max(...run.tiles.map(t => t.size_mm[2]));
+  const b = s.buildings;
+  const rows = [
+    ["Scala", `1:${Math.round(s.scale)}`],
+    ["Modello", `${s.model_mm[0].toFixed(0)} × ${s.model_mm[1].toFixed(0)} × ${height.toFixed(0)} mm`],
+    ["Pezzi", run.tiles.length === 1 ? "1" : `${run.tiles.length} da ${s.tile_mm[0].toFixed(0)} × ${s.tile_mm[1].toFixed(0)} mm`],
+    ["Dettaglio minimo", `${(s.min_feature_m * s.mm_per_m).toFixed(1)} mm = ${s.min_feature_m.toFixed(2)} m`],
+    ["Edifici", `${b.hybrid + b.regular_roof + b.mesh_roof} (${b.skipped} esclusi)`],
+    ["Materiale pieno", run.material ? `${run.material.total_cm3.toFixed(0)} cm³` : "–"],
+    ["Verifica STL", bad ? `${bad} non chiusi` : "solidi chiusi"],
+  ];
+  const thin = run.tiles.reduce((n, t) => n + (t.thin_fragments_removed || 0), 0), loose = run.tiles.reduce((n, t) => n + (t.floating_parts_removed || 0), 0);
+  if ("thin_fragments_removed" in (run.tiles[0] || {}))
+    rows.push(["Controllo dei pezzi", thin || loose ? `tolti ${thin} frammenti sottili` + (loose ? ` e ${loose} parti sospese` : "") : "niente da togliere"]);
+  $("info").innerHTML = rows.map(([k, v]) => `<span class="k">${k}</span><b>${v}</b>`).join("");
+  $("tiles").innerHTML = run.tiles.map(t => `<a class="card" download href="/stl/${encodeURIComponent(run.name)}/${t.name}.stl" title="Scarica ${t.name}.stl, ${t.volume_cm3} cm³">` +
+    `<span class="dot${good(t) ? "" : " bad"}"></span>${t.name}.stl</a>`).join("");
+  $("runs").value = run.name;
+  $("empty").hidden = true;
+  for (const id of ["info", "fit", "openFolder"]) $(id).hidden = false;
+  $("explodeBox").hidden = run.tiles.length < 2;
+}
+
+// orbit: drag rotates, right drag or Shift pans, wheel zooms
+let grab = null;
+canvas.addEventListener("pointerdown", e => { grab = {x: e.clientX, y: e.clientY, pan: e.button !== 0 || e.shiftKey}; canvas.setPointerCapture(e.pointerId); canvas.style.cursor = "grabbing"; });
+canvas.addEventListener("pointermove", e => {
+  if (!grab) return;
+  const dx = e.clientX - grab.x, dy = e.clientY - grab.y;
+  grab.x = e.clientX; grab.y = e.clientY;
+  if (grab.pan) {
+    const {s, u} = camera(), k = cam.dist * 2 * Math.tan(FOV / 2) / canvas.clientHeight;
+    cam.target = cam.target.map((v, i) => v - s[i] * dx * k + u[i] * dy * k);
+  } else {
+    cam.az -= dx * 0.006;
+    cam.el = Math.min(1.55, Math.max(0.05, cam.el + dy * 0.006));
+  }
+  redraw();
+});
+const release = () => { grab = null; canvas.style.cursor = "grab"; };
+canvas.addEventListener("pointerup", release);
+canvas.addEventListener("pointercancel", release);
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("wheel", e => { e.preventDefault(); cam.dist *= Math.exp(e.deltaY * 0.0012); redraw(); }, {passive: false});
+
+(async () => {
+  try {
+    const s = await api("/api/state");
+    fillForm(s.defaults);
+    showState(s);
+    if (s.error) setStatus("Errore: " + s.error, true);
+    if (s.runs.length) await loadRun(s.runs[0], true);
+    watch(s.running);
+  } catch (e) { setStatus(e.message, true); }
+})();
+</script>
+</body>
+</html>

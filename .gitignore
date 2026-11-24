@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.egg-info/
+
+# PyInstaller (rebuilt with the command in CLAUDE.md)
+build/
+dist/
+*.spec
+build.log
