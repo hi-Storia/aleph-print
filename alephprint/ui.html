@@ -109,6 +109,8 @@ select { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-
   <section>
     <h2>Alberi</h2>
     <label class="check plain"><input type="checkbox" id="trees"> <span>Tronchi degli alberi</span></label>
+    <label class="row">Allargamento alla base dei tronchi <span class="unit"><input type="number" id="trunk_flare_mm" min="0" step="0.1"><span>mm</span></span></label>
+    <p class="hint">I tronchi sono coni: alla base il diametro è maggiore di questo valore, così resistono meglio al tocco. 0 = cilindri.</p>
   </section>
 
   <section>
@@ -153,7 +155,7 @@ select { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-
 
 <script>
 const $ = id => document.getElementById(id);
-const NUMBERS = ["width_mm", "nozzle", "base_mm", "margin_mm"], TEXTS = ["bed", "road_widths"], WAYS = ["roads", "paths", "sidewalks"];
+const NUMBERS = ["width_mm", "nozzle", "base_mm", "margin_mm", "trunk_flare_mm"], TEXTS = ["bed", "road_widths"], WAYS = ["roads", "paths", "sidewalks"];
 const WAY_DEPTH = {roads: 0.32, paths: 0.16, sidewalks: 0.16};
 let current = null, running = false, shownCapture;
 
@@ -174,6 +176,7 @@ function fillForm(p) {
     $(k + "_mm").disabled = !(v > 0);
   }
   $("trees").checked = (p.trees ?? "trunks") === "trunks";
+  $("trunk_flare_mm").disabled = !$("trees").checked;
   for (const r of document.getElementsByName("split")) r.checked = r.value === (p.split ?? "auto");
 }
 
@@ -188,6 +191,7 @@ function readForm() {
 }
 
 for (const k of WAYS) $(k + "_on").addEventListener("change", e => { $(k + "_mm").disabled = !e.target.checked; });
+$("trees").addEventListener("change", e => { $("trunk_flare_mm").disabled = !e.target.checked; });
 
 function setStatus(text, error) { $("status").textContent = text; $("status").className = error ? "error" : ""; }
 

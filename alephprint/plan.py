@@ -39,6 +39,7 @@ class Params:
     split: str = option("auto", "auto: tiles that fit the bed; none: one STL of the whole model, to be cut in the slicer (connectors, dovetails)", ("auto", "none"))
     margin_mm: float = option(5.0, "free margin on the bed")
     trees: str = option("trunks", "trees as trunks, or left out", ("trunks", "none"))
+    trunk_flare_mm: float = option(0.2, "trunks are cones: this much wider at the ground than at the top, in mm of diameter (0 = cylinders)")
     roads_mm: float = option(0.32, "engrave carriageways this deep in the print (0 = off; use a multiple of the layer height, e.g. 0.32)")
     paths_mm: float = option(0.16, "engrave footpaths, cycleways, steps and pedestrian areas this deep (0 = off, e.g. 0.16)")
     sidewalks_mm: float = option(0.0, "engrave the sidewalks mapped in OSM this deep (0 = off, e.g. 0.16)")
@@ -343,8 +344,11 @@ def make_plan(capture, out, p, log=print):
             h = float(smooth[i, j])
             if not (x0 + 1 < x < x1 - 1 and y0 + 1 < y < y1 - 1) or .55 * h * mm_per_m < 2.0:
                 continue
-            trunks.append(dict(x=float(x), y=float(y), z0=float(terrain[i, j] - 1), z1=float(terrain[i, j] + .55 * h),
-                               radius=float(diameter_mm / mm_per_m / 2), tree_height=h))
+            # A cone, wider at the ground where a touch breaks a cylinder; the buried metre continues the same slope.
+            ground, top = float(terrain[i, j]), float(terrain[i, j] + .55 * h)
+            radius, flare = diameter_mm / mm_per_m / 2, p.trunk_flare_mm / mm_per_m / 2
+            trunks.append(dict(x=float(x), y=float(y), z0=ground - 1, z1=top, radius=float(radius),
+                               radius_bottom=float(radius + flare * (top - ground + 1) / (top - ground)), tree_height=h))
 
     # ---- fields for fuse.py ------------------------------------------------------------------------------
     step = int(np.clip(round(detail / CELL), 1, 8))  # height-field step in raster cells: about one nozzle width, 0.5 m at best

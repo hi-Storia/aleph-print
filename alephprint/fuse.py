@@ -205,7 +205,7 @@ def fuse(folder, log=print):
         kinds["aqueduct_wall"] += 1
         say("aqueduct line", a["line"], "arch cutters", cut, "invalid", failed)
     for t in plan["trunks"]:
-        parts.append(m3.Manifold.cylinder(t["z1"] - t["z0"], t["radius"], t["radius"], 10).translate([t["x"], t["y"], t["z0"]]))
+        parts.append(m3.Manifold.cylinder(t["z1"] - t["z0"], t["radius_bottom"], t["radius"], 10).translate([t["x"], t["y"], t["z0"]]))
     kinds["trunk"] = len(plan["trunks"])
     say("parts", len(parts), dict(kinds), "issues", len(issues))
 
