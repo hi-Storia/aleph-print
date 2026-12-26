@@ -11,7 +11,7 @@ reconstruction is rejected), raw relief kept from the mesh (aqueduct, unmapped s
 import json
 import math
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict
 
 import numpy as np
 import shapely
@@ -20,35 +20,12 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 from . import aqueduct as aq_model
-from .capture import lonlat_to_enu, osm_buildings
+from .capture import lonlat_to_enu, osm_buildings, outline
 from .reconstruct import build_plan, prism
 from .stepped import stepped_roof
 
 
-def option(default, help, choices=None):
-    return field(default=default, metadata=dict(help=help, choices=choices))
-
-
-@dataclass
-class Params:
-    """Print parameters; the metadata describes each one to the command line (and to any other interface)."""
-    width_mm: float = option(640.0, "printed width of the whole model (east-west)")
-    nozzle: float = option(0.4, "nozzle diameter in mm")
-    bed: str = option("340x320", "printer bed in mm")
-    base_mm: float = option(1.6, "minimum thickness of the base: what is left under the lowest point of the surface, engravings included")
-    split: str = option("auto", "auto: tiles that fit the bed; none: one STL of the whole model, to be cut in the slicer (connectors, dovetails)", ("auto", "none"))
-    margin_mm: float = option(5.0, "free margin on the bed")
-    trees: str = option("trunks", "trees as trunks, or left out", ("trunks", "none"))
-    trunk_flare_mm: float = option(0.2, "trunks are cones: this much wider at the ground than at the top, in mm of diameter (0 = cylinders)")
-    roads_mm: float = option(0.32, "engrave carriageways this deep in the print (0 = off; use a multiple of the layer height, e.g. 0.32)")
-    paths_mm: float = option(0.16, "engrave footpaths, cycleways, steps and pedestrian areas this deep (0 = off, e.g. 0.16)")
-    sidewalks_mm: float = option(0.0, "engrave the sidewalks mapped in OSM this deep (0 = off, e.g. 0.16)")
-    road_widths: str = option("", "override widths in metres, e.g. residential=5,footway=1.5,sidewalk=1.2")
-    only: str = option("", "debug: comma-separated OSM ids")
-    reuse: bool = option(False, "reuse the buildings of the previous run with these parameters")
-
-
-def make_plan(capture, out, p, log=print):
+def make_plan(capture, out, p, log, progress):
     """Write the print plan for the capture into out/print_<tag>/ and return that folder."""
     osm_path = capture / "map.osm"
     R = np.load(out / "rasters.npz")
@@ -67,15 +44,22 @@ def make_plan(capture, out, p, log=print):
     min_feature = 2 * p.nozzle / mm_per_m
     detail = p.nozzle / mm_per_m
     size_mm = np.array([x1 - x0, y1 - y0]) * mm_per_m
-    bed = np.array([float(v) for v in p.bed.split("x")]) - 2 * p.margin_mm
     best = None
-    for bx, by in (bed, bed[::-1]):
+    for bx, by in (p.plate, p.plate[::-1]):
         nx, ny = math.ceil(size_mm[0] / bx - 1e-9), math.ceil(size_mm[1] / by - 1e-9)
         if best is None or nx * ny < best[0] * best[1]:
             best = (nx, ny)
     nx, ny = best if p.split == "auto" else (1, 1)
     tiles = [dict(name=f"tile_r{j + 1}_c{i + 1}" if p.split == "auto" else "model", x=[x0 + (x1 - x0) * i / nx, x0 + (x1 - x0) * (i + 1) / nx],
                   y=[y0 + (y1 - y0) * j / ny, y0 + (y1 - y0) * (j + 1) / ny]) for j in range(ny) for i in range(nx)]
+    # The captured area: the whole rectangle, or the drawn polygon. There is no mesh beyond it, so the model ends there.
+    area = box(x0, y0, x1, y1)
+    ring = outline(capture, extras)
+    if ring is not None:
+        area = area.intersection(Polygon(ring).buffer(-TRIM, join_style="mitre"))
+        tiles = [t for t in tiles if box(t["x"][0], t["y"][0], t["x"][1], t["y"][1]).intersection(area).area > min_feature ** 2]
+        if not tiles:
+            raise ValueError("the captured area is too narrow to print")
     engrave = dict(roads=p.roads_mm, paths=p.paths_mm, sidewalks=p.sidewalks_mm)
     # The base keeps its minimum thickness under the deepest engraving at the lowest point of the terrain.
     base_bottom = float(terrain.min() - (p.base_mm + max(engrave.values())) / mm_per_m)
@@ -97,6 +81,8 @@ def make_plan(capture, out, p, log=print):
 
     def rasterize(poly):
         """Boolean window mask of a polygon on the raster: (slices, mask)."""
+        if poly.is_empty:
+            return None, None
         bx0, by0, bx1, by1 = poly.bounds
         i0, j0 = np.maximum(((np.array([bx0, by0]) - lo) / CELL).astype(int), 0)
         i1, j1 = np.minimum(((np.array([bx1, by1]) - lo) / CELL).astype(int) + 2, shape)
@@ -116,7 +102,6 @@ def make_plan(capture, out, p, log=print):
 
 
     # ---- buildings ------------------------------------------------------------------------------------
-    area_box = box(x0, y0, x1, y1)
     buildings = [b for b in osm_buildings(extras, osm_path) if "building" in b["tags"]]
     if p.only:
         buildings = [b for b in buildings if b["id"] in p.only.split(",")]
@@ -130,13 +115,14 @@ def make_plan(capture, out, p, log=print):
         old_solids = {s["id"]: s for s in previous["solids"]}
         old_report = {r["id"]: r for r in previous["report"] if r["mode"] != "skipped"}
     solids, report, roofs, building_mask = [], [], {}, np.zeros(shape, bool)
+    rng = np.random.default_rng(0)  # one per plan: the same capture gives the same model, however many were made before
     for done, b in enumerate(buildings):
-        log(f"buildings {done}/{len(buildings)}")
+        progress("Rebuilding the buildings", done, len(buildings))
         poly = Polygon(b["ring"], b["holes"]).buffer(0)
         if poly.geom_type != "Polygon" or poly.is_empty:
             report.append(dict(id=b["id"], mode="skipped", reason="invalid OSM polygon"))
             continue
-        if poly.intersection(area_box).area < .3 * poly.area:
+        if poly.intersection(area).area < .3 * poly.area:
             report.append(dict(id=b["id"], mode="skipped", reason="mostly outside the area"))
             continue
         sl, mask = rasterize(poly)
@@ -172,7 +158,7 @@ def make_plan(capture, out, p, log=print):
             bx0, by0, bx1, by1 = poly.buffer(6).bounds
             sel = (centroids[:, 0] > bx0) & (centroids[:, 0] < bx1) & (centroids[:, 1] > by0) & (centroids[:, 1] < by1)
             used, inv = np.unique(T[sel], return_inverse=True)
-            plan = build_plan(P[used], inv.reshape(-1, 3), b["ring"], b["holes"], ground=ground, bottom=bottom, min_feature=min_feature, name=b["id"])
+            plan = build_plan(P[used], inv.reshape(-1, 3), rng, b["ring"], b["holes"], ground=ground, bottom=bottom, min_feature=min_feature, name=b["id"])
             if not plan["quality"]["accepted"]:
                 reason = f"rejected: IoU {plan['quality']['iou_with_osm']:.2f}, roof within 30 cm {plan['quality']['roof_within_30cm']:.2f}"
         except Exception as error:  # the fallback below is the designed answer to any failure
@@ -214,8 +200,10 @@ def make_plan(capture, out, p, log=print):
                 report.append(dict(**entry, mode="mesh_roof", reason=reason, roof_spread_p10_p90=spread,
                                    regular_roof_within_50cm=None if regular is None else regular["quality"]))
 
+    progress("Rebuilding the buildings", len(buildings), len(buildings))
+
     # ---- raw relief kept from the mesh: aqueduct and unmapped structures -----------------------------------
-    log("relief, ways and trees ...")
+    progress("Adding relief, roads and trees")
     root = ET.parse(osm_path).getroot()
     nodes = {n.get("id"): (float(n.get("lat")), float(n.get("lon"))) for n in root.iter("node")}
     aqueduct = []
@@ -227,7 +215,7 @@ def make_plan(capture, out, p, log=print):
             aqueduct.append(LineString(np.stack((e, n), axis=1)))
     aq_mask = np.zeros(shape, bool)
     if aqueduct:
-        sl, m = rasterize(unary_union(aqueduct).buffer(4).intersection(area_box.buffer(5)))
+        sl, m = rasterize(unary_union(aqueduct).buffer(4).intersection(area.buffer(5)))
         if sl is not None:
             aq_mask[sl] = m
     top_surface = ndimage.median_filter(dsm, size=3)
@@ -249,15 +237,13 @@ def make_plan(capture, out, p, log=print):
     # The aqueduct is modelled apart (aqueduct.py): a regular wall with the arches measured in the mesh as boolean cutters.
     # Lines that cannot be modelled stay as raw relief.
     aqueduct_solids, aqueduct_report, modelled = [], [], np.zeros(shape, bool)
-    for k in range(len(aqueduct)):
-        if not (out / "aqueduct" / f"line{k}.npz").exists():
-            continue
-        built = aq_model.build(out / "aqueduct", k, terrain, lo, CELL, min_feature=min_feature)
-        if built is None or not built["walls"]:
+    for k, analysis in aq_model.surveyed(out):
+        built = aq_model.build(k, analysis, terrain, lo, CELL, min_feature=min_feature)
+        if not built["walls"]:
             continue
         aqueduct_solids.append(dict(line=k, walls=[dict(verts=w["verts"], faces=w["faces"]) for w in built["walls"]], cutters=built["cutters"]))
         aqueduct_report.append(built["report"])
-        sl, m = rasterize(built["analysis"]["line"].buffer(5).intersection(area_box.buffer(5)))
+        sl, m = rasterize(built["line"].buffer(5).intersection(area.buffer(5)))
         if sl is not None:
             modelled[sl] |= m
     aq = aq_mask & ~modelled & (ndsm > 1) & (green <= .6) & ~building_mask
@@ -284,9 +270,7 @@ def make_plan(capture, out, p, log=print):
     # Widths are assumed from the class unless OSM gives width or lanes; a band is never narrower than the printable feature.
     WAY_WIDTH = dict(motorway=12, trunk=10, primary=9, secondary=8, tertiary=7, residential=6, unclassified=6, living_street=6, service=4,
                      pedestrian=4, cycleway=2.5, footway=2, path=2, track=2.5, steps=2, sidewalk=1.5)
-    for item in filter(None, p.road_widths.split(",")):
-        name, value = item.split("=")
-        WAY_WIDTH[name.strip()] = float(value)
+    WAY_WIDTH.update(p.widths)
     LAYER_OF = dict(pedestrian="paths", cycleway="paths", footway="paths", path="paths", track="paths", steps="paths", sidewalk="sidewalks")
     ways, way_stats = [], {}
     if any(engrave.values()):
@@ -315,7 +299,7 @@ def make_plan(capture, out, p, log=print):
                 except (KeyError, ValueError):
                     width = float(tags["lanes"]) * 3.2 if layer == "roads" and tags.get("lanes", "").isdigit() else WAY_WIDTH[kind]
                 band = LineString(xy).buffer(max(width, min_feature) / 2, cap_style="round", join_style="round")
-            if band.intersects(area_box):
+            if band.intersects(area):
                 bands[layer].append(band)
                 counts[layer][kind] = counts[layer].get(kind, 0) + 1
         footprints = unary_union([Polygon(b["ring"], b["holes"]).buffer(0).buffer(.5) for b in buildings])
@@ -324,7 +308,7 @@ def make_plan(capture, out, p, log=print):
         for layer in sorted(bands, key=lambda name: -engrave[name]):
             if not bands[layer]:
                 continue
-            net = unary_union(bands[layer]).intersection(area_box.buffer(2)).difference(footprints).buffer(-.05).buffer(.05).simplify(.1)
+            net = unary_union(bands[layer]).intersection(area.buffer(2)).difference(footprints).buffer(-.05).buffer(.05).simplify(.1)
             polys = [g for g in getattr(net, "geoms", [net]) if g.geom_type == "Polygon" and g.area > max(4.0, min_feature ** 2)]
             ways.append(dict(layer=layer, depth_m=engrave[layer] / mm_per_m, polygons=[dict(exterior=np.array(g.exterior.coords).tolist(),
                                                                                            holes=[np.array(h.coords).tolist() for h in g.interiors]) for g in polys]))
@@ -339,10 +323,11 @@ def make_plan(capture, out, p, log=print):
         tree = (ndsm > 3) & ~building_mask & ~modelled & ~ndimage.binary_dilation(relief_mask, iterations=2) & ((green > .5) | (rough > .25) | canopy)
         tree = ndimage.binary_opening(tree, structure=np.ones((5, 5)))
         peaks = (ndimage.maximum_filter(smooth, size=int(spacing / CELL) | 1) == smooth) & tree
+        inner_area = area.buffer(-1)
         for i, j in zip(*np.nonzero(peaks)):
             x, y = lo + (np.array([i, j]) + .5) * CELL
             h = float(smooth[i, j])
-            if not (x0 + 1 < x < x1 - 1 and y0 + 1 < y < y1 - 1) or .55 * h * mm_per_m < 2.0:
+            if not shapely.contains_xy(inner_area, x, y) or .55 * h * mm_per_m < 2.0:
                 continue
             # A cone, wider at the ground where a touch breaks a cylinder; the buried metre continues the same slope.
             ground, top = float(terrain[i, j]), float(terrain[i, j] + .55 * h)
@@ -361,7 +346,8 @@ def make_plan(capture, out, p, log=print):
                    roof_features=sum(r.get("roof_features", 0) for r in report), dropped_for_scale=sum(r.get("dropped_for_scale", 0) for r in report),
                    trunks=len(trunks), aqueduct=aqueduct_report, ways=way_stats, trunk_diameter_mm=max(2.0, 5 * p.nozzle), relief=relief_stats, height_field_step_m=step * CELL,
                    terrain_relief_m=float(terrain.max() - terrain.min()))
-    (folder / "plan.tmp").write_text(json.dumps(dict(summary=summary, extent=[x0, y0, x1, y1], base_bottom=base_bottom, tiles=tiles, solids=solids,
+    polygons = None if ring is None else [np.array(g.exterior.coords).tolist() for g in getattr(area, "geoms", [area])]
+    (folder / "plan.tmp").write_text(json.dumps(dict(summary=summary, extent=[x0, y0, x1, y1], outline=polygons, base_bottom=base_bottom, tiles=tiles, solids=solids,
                                                       trunks=trunks, report=report, aqueduct=aqueduct_solids, ways=ways)))
     (folder / "plan.tmp").replace(folder / "plan.json")
     (folder / "buildings_report.json").write_text(json.dumps(report, indent=1))

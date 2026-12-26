@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D print preview</title>
+<style>
+:root { --view: #e9e7e1; --model: #d2d0c8; --model2: #c3c8cf; --panel: #ffffff; --ink: #1d1d1b; --line: #dcdad3; }
+@media (prefers-color-scheme: dark) {
+  :root { --view: #121214; --model: #c9c7bf; --model2: #aab3bf; --panel: #212124; --ink: #ecebe7; --line: #36363a; }
+}
+html, body { height: 100%; margin: 0; }
+body { background: var(--view); color: var(--ink); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+#controls { position: fixed; top: 12px; left: 12px; display: flex; gap: 8px; }
+#controls > * { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: inherit; font: inherit; cursor: pointer; }
+#message { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="controls">
+  <button id="fit">Fit</button>
+  <label id="separate"><input type="checkbox"> Separate the pieces</label>
+</div>
+<p id="message">Loading …</p>
+<script>
+/* viewer.js */
+</script>
+<script>
+const $ = selector => document.querySelector(selector);
+const packed = /* pieces */;
+
+async function unpack({data, offset, size}) {
+  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+  const plain = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+  return {triangles: Float32Array.from(new Uint16Array(plain), (v, i) => v / 65535 * size[i % 3]), offset, size};
+}
+
+(async () => {
+  const viewer = createViewer($("#view"));
+  if (!viewer) return $("#message").textContent = "This browser has no WebGL2, which the 3D view needs.";
+  viewer.show(await Promise.all(packed.map(unpack)));
+  $("#message").hidden = true;
+  $("#separate").hidden = packed.length < 2;
+  $("#fit").addEventListener("click", viewer.fit);
+  $("#separate input").addEventListener("change", e => viewer.separate(e.target.checked ? 12 : 0));
+})();
+</script>
+</body>
+</html>

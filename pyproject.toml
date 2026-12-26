@@ -2,11 +2,15 @@
 name = "alephprint"
 version = "0.1.0"
 description = "3D-printable model (STL) of an Aleph capture"
+readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["numpy", "scipy", "shapely", "pillow", "manifold3d"]
+dependencies = ["numpy", "scipy", "shapely>=2.1", "pillow", "manifold3d>=3.5,<4"]
 
 [project.scripts]
 alephprint = "alephprint.__main__:main"
+
+[project.entry-points."alephgeo.plugins"]
+print = "alephprint.plugin:plugin"
 
 [build-system]
 requires = ["setuptools"]
@@ -16,4 +20,4 @@ build-backend = "setuptools.build_meta"
 packages = ["alephprint"]
 
 [tool.setuptools.package-data]
-alephprint = ["*.html"]
+alephprint = ["*.html", "*.js"]

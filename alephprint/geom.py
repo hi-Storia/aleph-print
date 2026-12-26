@@ -1,8 +1,6 @@
 """Geometry helpers shared by the analysis and the reconstruction."""
 import numpy as np
 
-rng = np.random.default_rng(0)
-
 
 def face_data(P, T):
     a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
@@ -41,7 +39,7 @@ def fit_plane(points, weights=None):
     return n, float(n @ c), float(np.sqrt((w * r * r).sum() / w.sum()))
 
 
-def ransac_planes(points, normals, tol=0.2, angle=25, min_points=300, max_planes=12, iters=600):
+def ransac_planes(points, normals, rng, tol=0.2, angle=25, min_points=300, max_planes=12, iters=600):
     """Greedy RANSAC: planes as (n, d, inlier mask), using sample normals to reject cross-surface inliers."""
     left = np.ones(len(points), bool)
     cos = np.cos(np.radians(angle))
@@ -52,11 +50,11 @@ def ransac_planes(points, normals, tol=0.2, angle=25, min_points=300, max_planes
             break
         # Score candidates on a subset (large roofs would otherwise dominate the run time), refine on everything.
         sub = idx if len(idx) <= 12000 else rng.choice(idx, 12000, replace=False)
+        near, facing = points[sub], normals[sub]  # copied once: this loop is most of the time of a build
         best_count, seed = -1, None
-        for _ in range(iters):
-            i = rng.choice(sub)
+        for i in rng.choice(sub, iters):
             n = normals[i]
-            count = ((np.abs(points[sub] @ n - n @ points[i]) < tol) & (normals[sub] @ n > cos)).sum()
+            count = np.count_nonzero((np.abs(near @ n - n @ points[i]) < tol) & (facing @ n > cos))
             if count > best_count:
                 best_count, seed = count, i
         n = normals[seed]

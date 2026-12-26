@@ -1,6 +1,7 @@
-"""Caches derived once from the capture: welded mesh (scene.npz), scene rasters (rasters.npz), aqueduct elevations."""
+"""Caches derived once from the capture: welded mesh (scene.npz), scene rasters (rasters.npz), aqueduct (aqueduct.npz)."""
 import io
 import json
+from functools import partial
 
 import numpy as np
 from PIL import Image
@@ -12,10 +13,10 @@ from .capture import primitives, read_glb
 CELL = 0.5
 
 
-def weld(glb, out):
+def weld(glb, out, report):
     """Mesh with the vertices split by UV seams welded inside each tile and degenerate triangles dropped."""
     all_pos, all_tri, offset = [], [], 0
-    for mi, mname, pi, name, pos, uv, tri in primitives(*read_glb(glb)):
+    for mi, mname, pi, name, pos, uv, tri in primitives(*read_glb(glb), report):
         uniq, inv = np.unique(pos, axis=0, return_inverse=True)
         wtri = inv[tri]
         a, b, c = uniq[wtri[:, 0]], uniq[wtri[:, 1]], uniq[wtri[:, 2]]
@@ -28,7 +29,7 @@ def weld(glb, out):
     (out / "scene.tmp.npz").replace(out / "scene.npz")  # a cache exists only complete: the process may be killed while writing
 
 
-def rasters(glb, out, log=print):
+def rasters(glb, out, log, report):
     """Rasters on a 0.5 m grid (local east/north): surface height, bare terrain, greenness.
 
     Greenness comes from the textures (only used to tell vegetation from built relief, never for output).
@@ -43,7 +44,7 @@ def rasters(glb, out, log=print):
     bary = np.array([[1 / 3, 1 / 3, 1 / 3], [.6, .2, .2], [.2, .6, .2], [.2, .2, .6]])
     rng = np.random.default_rng(0)
 
-    for mi, mname, pi, name, pos, uv, tri in primitives(gltf, blob):
+    for mi, mname, pi, name, pos, uv, tri in primitives(gltf, blob, report):
         prim = gltf["meshes"][mi]["primitives"][pi]
         img = gltf["images"][gltf["textures"][gltf["materials"][prim["material"]]["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]]
         view = gltf["bufferViews"][img["bufferView"]]
@@ -88,14 +89,12 @@ def rasters(glb, out, log=print):
     log("grid", shape, "terrain z range", terrain.min().round(2), terrain.max().round(2), "ndsm p99", np.percentile(nd, 99).round(1))
 
 
-def prepare(capture, out, log=print):
+def prepare(capture, out, log, progress):
     """Compute what is missing in out; everything here depends on the capture only, not on the print parameters."""
     glb = capture / "mesh.glb"
     if not (out / "scene.npz").exists():
-        log("welding the mesh ...")
-        weld(glb, out)
+        weld(glb, out, partial(progress, "Reading the 3D mesh"))
     if not (out / "rasters.npz").exists():
-        log("rasters of the scene ...")
-        rasters(glb, out, log)
-    if not (out / "aqueduct").exists():
-        aqueduct.unroll(capture, out, log)
+        rasters(glb, out, log, partial(progress, "Mapping terrain and vegetation"))
+    if not (out / "aqueduct.npz").exists():
+        aqueduct.survey(capture, out, log, progress)

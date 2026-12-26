@@ -2,7 +2,6 @@
 import json
 import multiprocessing
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -14,18 +13,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import Params, build
+from . import Params, build, closed
 
-PAGE = Path(__file__).with_name("ui.html")
-# First words of a log line -> what the page says is going on.
-STAGES = (("welding", "Leggo la mesh 3D"), ("rasters of", "Analizzo terreno e vegetazione"), ("unrolling", "Misuro l'acquedotto"),
-          ("folder:", "Preparo il piano di stampa"), ("relief,", "Preparo rilievi, strade e alberi"))
+PAGE, VIEWER = Path(__file__).with_name("ui.html"), Path(__file__).with_name("viewer.js")
+# What the build says it is doing -> what the page says.
+STAGES = {"Reading the 3D mesh": "Leggo la mesh 3D", "Mapping terrain and vegetation": "Analizzo terreno e vegetazione",
+          "Measuring the aqueduct": "Misuro l'acquedotto", "Rebuilding the buildings": "Ricostruisco gli edifici",
+          "Adding relief, roads and trees": "Preparo rilievi, strade e alberi", "Building the solids": "Costruisco i solidi",
+          "Fusing and checking the pieces": "Costruisco e verifico i pezzi"}
 
 
 def child(capture, params, pipe):
-    """The build, in a process of its own so that stopping it is immediate: log lines, then ("done" | "error", text)."""
+    """The build, in a process of its own so that stopping it is immediate: sends "log" and "stage", then "done" or "error"."""
     try:
-        folder, _ = build(capture, params, log=lambda *words: pipe.send(" ".join(map(str, words))))
+        folder, _ = build(capture, params, log=lambda *words: pipe.send(("log", " ".join(map(str, words)))),
+                          progress=lambda phase, done=0, total=None: pipe.send(("stage", phase, done, total)))
         pipe.send(("done", folder.name))
     except BaseException as error:  # shown in the page, whatever it is
         pipe.send(("error", str(error) or type(error).__name__))
@@ -49,7 +51,7 @@ class Studio:
         self.capture = None
         self.log, self.running, self.error, self.last = [], False, None, None
         self.cancel = self.cancelled = False
-        self.stage, self.fraction, self.started, self.pieces, self.done = "", None, 0.0, 1, 0
+        self.stage, self.fraction, self.started = "", None, 0.0
         self.process = None
         self.lock = threading.Lock()
         if capture:
@@ -91,7 +93,7 @@ class Studio:
         report = json.loads((folder / "build.json").read_text())
         k, (ex0, ey0) = plan["summary"]["mm_per_m"], plan["extent"][:2]
         checks = {t["name"]: t for t in report["tiles"]}
-        tiles = [dict(checks[t["name"]], offset=[(t["x"][0] - ex0) * k, (t["y"][0] - ey0) * k]) for t in plan["tiles"] if t["name"] in checks]
+        tiles = [dict(checks[t["name"]], closed=closed(checks[t["name"]]), offset=[(t["x"][0] - ex0) * k, (t["y"][0] - ey0) * k]) for t in plan["tiles"] if t["name"] in checks]
         return dict(name=name, folder=str(folder), summary=plan["summary"], tiles=tiles, material=report.get("material"), issues=report["issues"])
 
     def start(self, body):
@@ -104,27 +106,8 @@ class Studio:
             self.running, self.error, self.log, self.last = True, None, [], None
             self.cancel = self.cancelled = False
             self.process = None
-            self.stage, self.fraction, self.started, self.pieces, self.done = "Avvio", None, time.time(), 1, 0
+            self.stage, self.fraction, self.started = "Avvio", None, time.time()
         threading.Thread(target=self.work, args=(params,), daemon=True).start()
-
-    def note(self, *words):
-        """The build's log: keeps the lines and follows the stage."""
-        line = " ".join(map(str, words))
-        self.log.append(line)
-        tiles = re.search(r"(\d+) x (\d+) tiles", line)
-        if tiles:
-            self.pieces = int(tiles[1]) * int(tiles[2])
-        buildings = re.match(r"buildings (\d+)/(\d+)", line)
-        if buildings:
-            self.stage, self.fraction = f"Ricostruisco gli edifici: {buildings[1]} di {buildings[2]}", int(buildings[1]) / max(int(buildings[2]), 1)
-        elif "] parts " in line or "'name': '" in line:  # fuse.py: all solids ready, then one line per finished tile
-            self.done += "'name': '" in line
-            self.stage = f"Costruisco e verifico i pezzi: {min(self.done + 1, self.pieces)} di {self.pieces}"
-            self.fraction = self.done / self.pieces
-        else:
-            for start, text in STAGES:
-                if line.startswith(start):
-                    self.stage, self.fraction = text, None
 
     def work(self, params):
         receive, send = multiprocessing.Pipe(duplex=False)
@@ -136,11 +119,15 @@ class Studio:
         result = None
         try:
             while True:
-                message = receive.recv()
-                if isinstance(message, tuple):
-                    result = message
+                kind, *rest = receive.recv()
+                if kind == "log":
+                    self.log.append(rest[0])
+                elif kind == "stage":
+                    phase, done, total = rest
+                    self.stage = STAGES.get(phase, phase) + (f": {min(done + 1, total)} di {total}" if total else "")
+                    self.fraction = done / total if total else None
                 else:
-                    self.note(message)
+                    result = kind, rest[0]
         except (EOFError, OSError):  # the process ended, or was killed
             pass
         self.process.join()
@@ -192,6 +179,8 @@ def handler(studio):
                     return self.reply(dict(error="forbidden"), 403)
                 if url.path == "/":
                     return self.reply(PAGE.read_bytes(), kind="text/html; charset=utf-8")
+                if url.path == "/viewer.js":
+                    return self.reply(VIEWER.read_bytes(), kind="text/javascript; charset=utf-8")
                 if url.path == "/api/state":
                     return self.reply(studio.state())
                 if url.path == "/api/run":

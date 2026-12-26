@@ -38,10 +38,16 @@ def to_enu(positions):
     return np.stack((positions[:, 0], -positions[:, 2], positions[:, 1]), axis=1)
 
 
-def primitives(gltf, blob):
-    """Yield (mesh index, mesh name, primitive index, material name, ENU float64 positions, uv, triangles)."""
+def primitives(gltf, blob, report):
+    """Yield (mesh index, mesh name, primitive index, material name, ENU float64 positions, uv, triangles).
+
+    report(done, total) is called before each one, so that a build can show how far it is and be stopped.
+    """
+    done, total = 0, sum(len(mesh["primitives"]) for mesh in gltf["meshes"])
     for mi, mesh in enumerate(gltf["meshes"]):
         for pi, prim in enumerate(mesh["primitives"]):
+            report(done, total)
+            done += 1
             pos = to_enu(accessor(gltf, blob, prim["attributes"]["POSITION"]).astype(np.float64))
             uv = accessor(gltf, blob, prim["attributes"]["TEXCOORD_0"])
             tri = accessor(gltf, blob, prim["indices"]).astype(np.int64).reshape(-1, 3)
@@ -63,6 +69,16 @@ def lonlat_to_enu(lat, lon, lat0, lon0, radius):
     la, lo = np.radians(lat), np.radians(lon)
     p = radius * np.stack((np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)), axis=-1)
     return p @ east, p @ north
+
+
+def outline(capture, extras):
+    """The polygon of the capture (Nx2, working frame), outside which the mesh is cut away; None for a north-up rectangle."""
+    path = capture / "manifest.json"
+    corners = json.loads(path.read_text(encoding="utf-8"))["polygon"] if path.exists() else []
+    lat, lon = np.array(corners).reshape(-1, 2).T
+    if len(corners) < 3 or (len(corners) == 4 and len(set(lat)) == len(set(lon)) == 2):
+        return None
+    return np.stack(lonlat_to_enu(lat, lon, extras["latitude"], extras["longitude"], extras["radius"]), axis=1)
 
 
 def osm_buildings(extras, path):

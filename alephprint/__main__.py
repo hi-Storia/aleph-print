@@ -5,7 +5,7 @@ import multiprocessing
 import sys
 from dataclasses import fields
 
-from . import Params, build
+from . import Params, build, closed
 
 
 def main():
@@ -22,14 +22,21 @@ def main():
         if f.type is bool:
             ap.add_argument(flag, action="store_true", help=f.metadata["help"])
         else:
-            ap.add_argument(flag, type=f.type, default=f.default, choices=f.metadata["choices"], help=f.metadata["help"])
+            ap.add_argument(flag, type=f.type, default=f.default, choices=f.metadata["choices"] or None, help=f.metadata["help"])
     args = vars(ap.parse_args())
     capture, out, ui = args.pop("capture"), args.pop("out"), args.pop("ui")
     if ui or not capture:  # no capture: started by double click
         from .ui import serve
         return serve(capture)
-    folder, report = build(capture, Params(**args), out, functools.partial(print, flush=True))
-    bad = [t["name"] for t in report["tiles"] if t["open_edges"] or t["overshared_edges"] or t["misoriented_edges"] or not t["valid_solid_after_weld"]]
+    try:
+        params = Params(**args)
+    except ValueError as error:
+        ap.error(str(error))
+    try:
+        folder, report = build(capture, params, out, functools.partial(print, flush=True))
+    except FileNotFoundError as error:
+        raise SystemExit(str(error))
+    bad = [t["name"] for t in report["tiles"] if not closed(t)]
     print(f"{len(report['tiles'])} STL in {folder}" + (f"; NOT printable as they are: {', '.join(bad)}" if bad else "; all closed solids"))
     raise SystemExit(1 if bad else 0)
 

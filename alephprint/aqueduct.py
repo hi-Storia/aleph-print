@@ -1,4 +1,4 @@
-"""Aqueduct model from the unrolled mesh (see unroll): a regular wall with a regular arcade cut by booleans.
+"""Aqueduct model from the unrolled mesh (see survey): a regular wall with a regular arcade cut by booleans.
 
 Per OSM line, the mesh is unrolled to (distance along the line, height above terrain).
   wall    = swept rectangle following the measured centre line, thickness and top profile
@@ -11,8 +11,8 @@ Scale rules: thickness is raised to the printable minimum; arches narrower than 
 """
 import io
 import json
-import shutil
 import xml.etree.ElementTree as ET
+from functools import partial
 
 import numpy as np
 import shapely
@@ -28,8 +28,22 @@ H0, H1 = -1.0, 16.0
 BAND = (1.0, 3.5)  # heights above ground where every arch is open
 
 
-def unroll(capture, out, log=print):
-    """Unroll the mesh along each OSM aqueduct line (historic=aqueduct): out/aqueduct/line<k>.npz. Nothing if OSM has none."""
+def survey(capture, out, log, progress):
+    """Unroll the mesh along each OSM aqueduct line (historic=aqueduct) and analyse it: out/aqueduct.npz, empty if OSM has none."""
+    found = {f"{k}/{name}": value for k, a in enumerate(unroll(capture, out, log, progress)) if a for name, value in a.items()}
+    np.savez_compressed(out / "aqueduct.tmp.npz", **found)
+    (out / "aqueduct.tmp.npz").replace(out / "aqueduct.npz")
+
+
+def surveyed(out):
+    """The lines with a wall in the mesh, as (number, analysis)."""
+    with np.load(out / "aqueduct.npz") as saved:
+        for k in sorted({int(key.split("/")[0]) for key in saved.files}):
+            yield k, {key.split("/")[1]: saved[key] for key in saved.files if key.startswith(f"{k}/")}
+
+
+def unroll(capture, out, log, progress):
+    """Yield the analysis of each line, from samples of the mesh in the frame of the line."""
     root = ET.parse(capture / "map.osm").getroot()
     nodes = {n.get("id"): (float(n.get("lat")), float(n.get("lon"))) for n in root.iter("node")}
     extras = json.loads((out / "extras.json").read_text())
@@ -42,7 +56,6 @@ def unroll(capture, out, log=print):
             lines.append(LineString(np.stack((e, n), axis=1)))
     if not lines:
         return
-    log("unrolling the aqueduct ...")
     R = np.load(out / "rasters.npz")
     terrain, lo, cell = R["terrain"], R["lo"], float(R["cell"])
     gltf, blob = read_glb(capture / "mesh.glb")
@@ -53,8 +66,8 @@ def unroll(capture, out, log=print):
     bx0, by0, bx1, by1 = zone.bounds
     rng = np.random.default_rng(0)
 
-    pts, cols, nrm = [], [], []
-    for mi, mname, pi, name, pos, uv, tri in primitives(gltf, blob):
+    points, colours, normals = [], [], []
+    for mi, mname, pi, name, pos, uv, tri in primitives(gltf, blob, partial(progress, "Measuring the aqueduct")):
         if pos[:, 0].max() < bx0 or pos[:, 0].min() > bx1 or pos[:, 1].max() < by0 or pos[:, 1].min() > by1:
             continue
         c = pos[tri].mean(1)
@@ -79,21 +92,21 @@ def unroll(capture, out, log=print):
         t = w[:, :1] * uv[tri[idx, 0]] + w[:, 1:2] * uv[tri[idx, 1]] + w[:, 2:] * uv[tri[idx, 2]]
         px = np.clip((t[:, 0] * rgb.shape[1]).astype(int), 0, rgb.shape[1] - 1)
         py = np.clip((t[:, 1] * rgb.shape[0]).astype(int), 0, rgb.shape[0] - 1)
-        pts.append(p)
-        cols.append(rgb[py, px])
-        nrm.append(normal[idx])
-    if not pts:
+        points.append(p)
+        colours.append(rgb[py, px])
+        normals.append(normal[idx])
+    if not points:
         return
-    pts, cols, nrm = np.concatenate(pts), np.concatenate(cols), np.concatenate(nrm)
+    points, colours, normals = np.concatenate(points), np.concatenate(colours), np.concatenate(normals)
 
-    folder = out / "aqueduct.tmp"  # renamed when every line is written: the process may be killed in between
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir()
     for k, line in enumerate(merged):
+        x, y, (bx0, by0, bx1, by1) = points[:, 0], points[:, 1], line.bounds
+        mine = (x > bx0 - 16) & (x < bx1 + 16) & (y > by0 - 16) & (y < by1 + 16)  # with room to spare: 8 m are used
+        pts, cols, nrm = points[mine], colours[mine], normals[mine]
         s = shapely.line_locate_point(line, shapely.points(pts[:, :2]))
-        foot = np.array([[g.x, g.y] for g in shapely.line_interpolate_point(line, s)])
-        ahead = np.array([[g.x, g.y] for g in shapely.line_interpolate_point(line, np.minimum(s + .5, line.length))])
-        back = np.array([[g.x, g.y] for g in shapely.line_interpolate_point(line, np.maximum(s - .5, 0))])
+        corners = np.array(line.coords)
+        reached = np.r_[0, np.cumsum(np.linalg.norm(np.diff(corners, axis=0), axis=1))]  # length of the line up to each corner
+        foot, ahead, back = (np.stack([np.interp(at, reached, values) for values in corners.T], axis=1) for at in (s, s + .5, s - .5))
         tangent = ahead - back
         tangent /= np.maximum(np.linalg.norm(tangent, axis=1), 1e-9)[:, None]
         left = np.stack((-tangent[:, 1], tangent[:, 0]), 1)
@@ -102,9 +115,8 @@ def unroll(capture, out, log=print):
         i, j = np.clip(((foot - lo) / cell).astype(int), 0, np.array(terrain.shape) - 1).T
         h = pts[:, 2] - terrain[i, j]
         side = (nrm[:, :2] * left).sum(1)  # >0: face looking left of the line
-        np.savez_compressed(folder / f"line{k}.npz", coords=np.array(line.coords), s=s[near], d=d[near], h=h[near], side=side[near], nz=nrm[near, 2], rgb=cols[near])
         log(f"aqueduct line {k}: length {line.length:.0f} m")
-    folder.replace(out / "aqueduct")
+        yield analyse(line, s[near], d[near], h[near], side[near], cols[near].astype(float))
 
 
 def median_smooth(values, window):
@@ -116,13 +128,9 @@ def median_smooth(values, window):
     return np.interp(np.arange(n), np.flatnonzero(ok), out[ok]) if ok.any() else out
 
 
-def analyse(folder, k):
-    """Wall profiles, silhouette and arch evidence of line k."""
-    d = np.load(folder / f"line{k}.npz")
-    line = LineString(d["coords"])
-    rgb = d["rgb"].astype(float)
+def analyse(line, s, lat, h, side, rgb):
+    """Wall profiles, silhouette and arch evidence of a line, from samples (distance along it, offset, height, facing, colour)."""
     green = (2 * rgb[:, 1] - rgb[:, 0] - rgb[:, 2]) / (rgb.sum(1) + 1) > .04
-    s, lat, h, side = d["s"], d["d"], d["h"], d["side"]
     n, rows = int(line.length / RES) + 1, int((H1 - H0) / RES)
     col = np.clip((s / RES).astype(int), 0, n - 1)
     row = ((h - H0) / RES).astype(int)
@@ -175,7 +183,7 @@ def analyse(folder, k):
         wall_lum = np.median(lu[flat]) if flat.any() else 255.0
         evidence |= ~cover | (cover & (dep > .5)) | (cover & (lu < .6 * wall_lum))
     evidence &= valid
-    return dict(line=line, n=n, rows=rows, has=has, top=top, centre=centre, thick=thick, mask=mask, through=through, evidence=evidence, hgrid=hgrid)
+    return dict(coords=np.array(line.coords), has=has, top=top, centre=centre, thick=thick, through=through, evidence=evidence)
 
 
 def find_arches(a):
@@ -192,7 +200,7 @@ def find_arches(a):
             unclear += width > 4.5
             continue
         crown_row = band.stop
-        while crown_row < a["rows"] - 1 and a["evidence"][crown_row, c0:c1 + 1].mean() > .35:
+        while crown_row < len(a["evidence"]) - 1 and a["evidence"][crown_row, c0:c1 + 1].mean() > .35:
             crown_row += 1
         crown = float(H0 + crown_row * RES)
         mid = (c0 + c1) // 2
@@ -245,12 +253,9 @@ def regularise(arches):
                         position_shift_median_m=float(np.median(moved)) if moved else 0.0, position_shift_max_m=float(np.max(moved)) if moved else 0.0)
 
 
-def build(folder, k, terrain, lo, cell, min_feature=0.0, bury=1.5):
-    """Solids for line k: walls and arch cutters (verts, faces), plus a report."""
-    a = analyse(folder, k)
-    if a is None:
-        return None
-    line, n = a["line"], a["n"]
+def build(k, a, terrain, lo, cell, min_feature=0.0, bury=1.5):
+    """Solids for line k from its analysis: walls and arch cutters (verts, faces), plus a report."""
+    line, n = LineString(a["coords"]), len(a["has"])
 
     def frame(s):
         p = np.array(line.interpolate(s).coords[0])
@@ -339,4 +344,4 @@ def build(folder, k, terrain, lo, cell, min_feature=0.0, bury=1.5):
                   top_median_m=float(np.median(a["top"][a["has"]])) if a["has"].any() else None,
                   arches_cut=len(kept), open_in_mesh=sum(x["through"] for x in kept), from_one_face_or_texture=sum(not x["through"] and not x.get("inferred") for x in kept), from_rhythm_only=sum(bool(x.get("inferred")) for x in kept),
                   arches_left_closed=closed, unclear_openings=int(unclear), rhythm=rhythm)
-    return dict(walls=walls, cutters=cutters, report=report, analysis=a, arches=kept)
+    return dict(line=line, walls=walls, cutters=cutters, report=report)

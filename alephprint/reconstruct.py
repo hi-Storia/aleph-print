@@ -79,7 +79,7 @@ def clusters(values, tol):
     return groups
 
 
-def build_plan(P, T, ring, holes=(), ground=None, bottom=None, min_feature=0.0, name=""):
+def build_plan(P, T, rng, ring, holes=(), ground=None, bottom=None, min_feature=0.0, name=""):
     """Return the reconstruction plan (solids in world coordinates, supports, residuals, quality)."""
     osm = Polygon(ring, holes)
     N, A, C = face_data(P, T)
@@ -160,7 +160,7 @@ def build_plan(P, T, ring, holes=(), ground=None, bottom=None, min_feature=0.0, 
     roofm = within(S, 1.0) & (SN[:, 2] > .5) & (SL[:, 2] > threshold)
     RP, RNn = SL[roofm], SN[roofm]
     planes = []
-    for n, dd, mask in ransac_planes(RP, RNn, tol=.2, min_points=DENSITY * 6):
+    for n, dd, mask in ransac_planes(RP, RNn, rng, tol=.2, min_points=DENSITY * 6):
         slope, az = np.degrees(np.arccos(n[2])), np.degrees(np.arctan2(n[1], n[0]))
         snapped = round(az / 90) * 90
         p = dict(raw_slope=float(slope), raw_azimuth=float(az), area=float(mask.sum() / DENSITY), mask=mask)
