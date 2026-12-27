@@ -3,8 +3,10 @@ import json
 import math
 import struct
 import xml.etree.ElementTree as ET
+from typing import NamedTuple
 
 import numpy as np
+import shapely
 
 DTYPES = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3}
@@ -81,36 +83,77 @@ def outline(capture, extras):
     return np.stack(lonlat_to_enu(lat, lon, extras["latitude"], extras["longitude"], extras["radius"]), axis=1)
 
 
-def osm_buildings(extras, path):
-    """Closed building ways (and multipolygon outers) as dicts with tags and an Nx2 ENU ring."""
-    root = ET.parse(path).getroot()
-    nodes = {n.get("id"): (float(n.get("lat")), float(n.get("lon"))) for n in root.iter("node")}
-    ways = {w.get("id"): w for w in root.iter("way")}
-    lat0, lon0, radius = extras["latitude"], extras["longitude"], extras["radius"]
+class Way(NamedTuple):
+    """A way of OSM: its tags, the ids of its nodes, and the places (Nx2, working frame) of those that the map has."""
+    tags: dict
+    nodes: list
+    xy: np.ndarray
 
-    def ring(way):
-        refs = [nd.get("ref") for nd in way.iter("nd")]
-        if len(refs) < 4 or refs[0] != refs[-1] or any(r not in nodes for r in refs):
-            return None
-        ll = np.array([nodes[r] for r in refs])
-        e, n = lonlat_to_enu(ll[:, 0], ll[:, 1], lat0, lon0, radius)
-        return np.stack((e, n), axis=1)
+    @property
+    def ring(self):
+        """Its places if it is closed and none is missing, otherwise None."""
+        return self.xy if len(self.nodes) >= 4 and self.nodes[0] == self.nodes[-1] and len(self.xy) == len(self.nodes) else None
 
-    out = []
-    for wid, way in ways.items():
-        tags = {t.get("k"): t.get("v") for t in way.iter("tag")}
-        if "building" in tags or "building:part" in tags:
-            r = ring(way)
-            if r is not None:
-                out.append(dict(id=f"way/{wid}", tags=tags, ring=r, holes=[]))
-    for rel in root.iter("relation"):
-        tags = {t.get("k"): t.get("v") for t in rel.iter("tag")}
-        if tags.get("type") == "multipolygon" and ("building" in tags or "building:part" in tags):
-            outers = [m.get("ref") for m in rel.iter("member") if m.get("type") == "way" and m.get("role") == "outer"]
-            inners = [m.get("ref") for m in rel.iter("member") if m.get("type") == "way" and m.get("role") == "inner"]
-            if len(outers) == 1 and outers[0] in ways:
-                r = ring(ways[outers[0]])
-                if r is not None:
-                    holes = [h for h in (ring(ways[i]) for i in inners if i in ways) if h is not None]
-                    out.append(dict(id=f"relation/{rel.get('id')}", tags=tags, ring=r, holes=holes))
+
+class Map:
+    """The OSM map of a capture: ways by id, relations as (id, tags, ids of their ways by role), tagged nodes as (id, tags, place)."""
+
+    def __init__(self, extras, path):
+        root = ET.parse(path).getroot()
+        where = {n.get("id"): (float(n.get("lat")), float(n.get("lon"))) for n in root.iter("node")}
+
+        def tags(item):
+            return {t.get("k"): t.get("v") for t in item.iter("tag")}
+
+        def xy(ids):
+            lat, lon = np.array([where[i] for i in ids if i in where]).reshape(-1, 2).T
+            return np.stack(lonlat_to_enu(lat, lon, extras["latitude"], extras["longitude"], extras["radius"]), axis=1)
+        self.ways, self.relations = {}, []
+        for way in root.iter("way"):
+            nodes = [nd.get("ref") for nd in way.iter("nd")]
+            self.ways[way.get("id")] = Way(tags(way), nodes, xy(nodes))
+        for relation in root.iter("relation"):
+            members = {}
+            for m in relation.iter("member"):
+                if m.get("type") == "way":
+                    members.setdefault(m.get("role"), []).append(m.get("ref"))
+            self.relations.append((relation.get("id"), tags(relation), members))
+        self.places = [(n.get("id"), tags(n), xy([n.get("id")])[0]) for n in root.iter("node") if len(n)]
+
+    def rings(self, ids):
+        """The rings (Nx2) that ways make: those closed, and those of several ways joined end to end."""
+        ways = [self.ways[i] for i in ids if i in self.ways]
+        pieces = [shapely.LineString(way.xy.round(6)) for way in ways if way.ring is None and len(way.xy) == len(way.nodes) > 1]
+        return [way.ring for way in ways if way.ring is not None] + [np.array(polygon.exterior.coords) for polygon in shapely.get_parts(shapely.polygonize(pieces))]
+
+
+# Values of man_made for what stands up like a building, also where OSM does not say that it is one.
+TALL = {"beacon", "campanile", "chimney", "column", "communications_tower", "dovecote", "gasometer", "kiln", "lighthouse", "minaret", "obelisk",
+        "observatory", "silo", "storage_tank", "stupa", "tower", "water_tower", "windmill"}
+
+
+def stands(tags):
+    """Whether something of OSM is a building, or as good as one, and not a part of another."""
+    return tags.get("building", "no") != "no" or tags.get("man_made") in TALL and "building:part" not in tags
+
+
+def osm_buildings(osm):
+    """Closed building ways (and multipolygon outers), and the parts of buildings, as dicts with tags and an Nx2 ENU ring."""
+    built = lambda tags: stands(tags) or "building:part" in tags
+    out = [dict(id=f"way/{i}", tags=way.tags, ring=way.ring, holes=[]) for i, way in osm.ways.items()
+           if built(way.tags) and way.ring is not None]
+    for i, tags, members in osm.relations:
+        if tags.get("type") == "multipolygon" and built(tags):
+            outer, inner = (osm.rings(members.get(role, [])) for role in ("outer", "inner"))
+            for k, ring in enumerate(outer):
+                holes = [hole for hole in inner if len(outer) == 1 or shapely.contains_xy(shapely.Polygon(ring), *hole.mean(axis=0))]
+                out.append(dict(id=f"relation/{i}" + f"/{k + 1}" * (len(outer) > 1), tags=tags, ring=ring, holes=holes))
     return out
+
+
+def footprints(osm):
+    """The buildings as polygons, by id. A part that OSM draws outside all of them is one too, unless it is below the ground or hangs."""
+    drawn = {b["id"]: (b["tags"], shapely.Polygon(b["ring"], b["holes"]).buffer(0)) for b in osm_buildings(osm)}
+    whole = shapely.union_all([shape for tags, shape in drawn.values() if stands(tags)])
+    hangs = lambda tags: tags["building:part"] == "roof" or tags.get("layer", "0").startswith("-") or any(tags.get(key, "0") != "0" for key in ("min_height", "building:min_level"))
+    return {name: shape for name, (tags, shape) in drawn.items() if stands(tags) or not hangs(tags) and shape.difference(whole).area > shape.area / 2}

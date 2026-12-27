@@ -18,7 +18,9 @@ from . import Params, build, closed
 PAGE, VIEWER = Path(__file__).with_name("ui.html"), Path(__file__).with_name("viewer.js")
 # What the build says it is doing -> what the page says.
 STAGES = {"Reading the 3D mesh": "Leggo la mesh 3D", "Mapping terrain and vegetation": "Analizzo terreno e vegetazione",
-          "Measuring the aqueduct": "Misuro l'acquedotto", "Rebuilding the buildings": "Ricostruisco gli edifici",
+          "Measuring bridges and aqueducts": "Misuro ponti e acquedotti",
+          "Rebuilding the buildings": "Ricostruisco gli edifici",
+          "Rebuilding what OSM does not have": "Ricostruisco ciò che OSM non ha",
           "Adding relief, roads and trees": "Preparo rilievi, strade e alberi", "Building the solids": "Costruisco i solidi",
           "Fusing and checking the pieces": "Costruisco e verifico i pezzi"}
 

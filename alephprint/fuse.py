@@ -1,9 +1,9 @@
 """Build the printable tiles from a print plan with the Manifold library.
 
-Every solid of the plan (building volumes, roof parts, balconies, recesses, aqueduct wall and arches, trunks) becomes a
-Manifold; the booleans between them, the fusion into the terrain slab and the cut into tiles are all done by Manifold,
-which guarantees closed, consistently oriented results. Each STL is then read back the way a slicer reads it
-(vertices merged by position) and checked: every edge must belong to exactly two triangles, once in each direction.
+Every solid of the plan (parts of a building, balconies, towers, aqueducts, bridges, trees) becomes a Manifold; the
+booleans between them, the fusion into the terrain slab and the cut into tiles are all done by Manifold, which guarantees
+closed, consistently oriented results. Each STL is then read back the way a slicer reads it (vertices merged by position)
+and checked: every edge must belong to exactly two triangles, once in each direction.
 """
 import json
 import math
@@ -15,11 +15,15 @@ from collections import Counter, deque
 import manifold3d as m3
 import numpy as np
 import shapely
+from scipy import ndimage
 from shapely.geometry import MultiPolygon, Polygon, box
 
 STL = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
 CLEAN = 0.005  # mm: details smaller than this are removed before writing (single precision could not keep them apart)
+FINE = 0.02    # mm: the same for the ground, an eighth of a layer: or its unevenness would make the files twice as large
 GROW = 3e-4    # relative growth of each part (3 microns per 10 mm from its centre) so that touching parts overlap
+THREAD = 0.05  # mm: half the side of what joins two solids that touch only along an edge, too thin to be seen
+CUBE = np.stack(np.meshgrid((-1, 1), (-1, 1), (-1, 1)), -1).reshape(-1, 3)
 
 
 def orient(tris):
@@ -71,8 +75,32 @@ def from_polygons(item):
     return None if tris is None else manifold(uniq, tris)
 
 
+def prism(item):
+    """Manifold (metres) over the rings of a polygon, from a flat bottom up to the plane z = c + gx x + gy y.
+
+    The top is lifted onto the plane, not cut by it: the walls of parts side by side keep exactly the same corners, and fuse.
+    """
+    c, gx, gy = item["plane"]
+
+    def lift(corners):
+        x, y, z = corners.T
+        return np.stack((x, y, np.where(z > 0, c + gx * x + gy * y, item["bottom"])), 1)
+    return m3.CrossSection([np.array(ring) for ring in item["rings"]], m3.FillRule.EvenOdd).extrude(1).warp_batch(lift)
+
+
+def tree(t):
+    """Manifold (metres) of a trunk, with its crown if it has one: a cone that widens upwards, under half an ellipsoid."""
+    trunk = m3.Manifold.cylinder(t["z1"] - t["z0"], t["radius_bottom"], t["radius"], 10).translate([0, 0, t["z0"]])
+    if "crown" in t:
+        c, turn = t["crown"], np.linspace(0, math.pi / 2, 7)
+        dome = np.stack((c["radius"] * np.cos(turn), c["z1"] + (c["z2"] - c["z1"]) * np.sin(turn)), 1)
+        dome[-1, 0] = 0
+        trunk += m3.CrossSection([np.concatenate(([[0, c["z0"]]], dome))]).revolve(20)
+    return trunk.translate([t["x"], t["y"], 0])
+
+
 def slab(top, xs, ys, bottom):
-    """Closed solid under a grid of corner heights with a flat bottom (any units)."""
+    """Closed solid under a grid of corner heights with a flat bottom (mm)."""
     n, m = len(xs), len(ys)
     X, Y = np.meshgrid(xs, ys, indexing="ij")
     verts = np.stack((X.ravel(), Y.ravel(), np.asarray(top, np.float64).ravel()), 1)
@@ -85,7 +113,8 @@ def slab(top, xs, ys, bottom):
     nxt = (q + 1) % r
     tris += [np.stack((ring[nxt], ring[q], b0 + q), 1), np.stack((ring[nxt], b0 + q, b0 + nxt), 1), np.stack((np.full(r, b0 + r), b0 + nxt, b0 + q), 1)]
     verts = np.concatenate((verts, np.stack((verts[ring, 0], verts[ring, 1], np.full(r, bottom)), 1), [[np.mean(xs), np.mean(ys), bottom]]))
-    return manifold(verts, np.concatenate(tris))
+    solid = manifold(verts, np.concatenate(tris))
+    return solid and solid.simplify(FINE)
 
 
 def corner(values):
@@ -98,16 +127,20 @@ def corner(values):
 
 
 def weld_short_edges(verts, tris, limit):
-    """Merge the ends of every edge shorter than limit, then drop collapsed triangles and coincident back-to-back pairs."""
+    """Merge the vertices that single precision cannot tell apart and the ends of every edge shorter than limit, then drop collapsed
+    triangles and coincident back-to-back pairs: the two faces of a fin or a slit without thickness."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
     verts, tris = np.asarray(verts, np.float64), np.asarray(tris, np.int64)
+    n = len(verts)
+    _, first, same = np.unique(verts.astype(np.float32), axis=0, return_index=True, return_inverse=True)
+    alike = np.column_stack((np.arange(n), first[same]))
     for _ in range(8):
         e = np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]))
-        short = e[np.linalg.norm(verts[e[:, 0]] - verts[e[:, 1]], axis=1) < limit]
+        short = np.concatenate((e[np.linalg.norm(verts[e[:, 0]] - verts[e[:, 1]], axis=1) < limit], alike[alike[:, 0] != alike[:, 1]]))
         if not len(short):
             break
-        n = len(verts)
+        alike = alike[:0]
         count, label = connected_components(coo_matrix((np.ones(len(short)), (short[:, 0], short[:, 1])), (n, n)), directed=False)
         keep = np.full(count, n)
         np.minimum.at(keep, label, np.arange(n))  # each cluster keeps the position of its first vertex: nothing new is invented
@@ -118,6 +151,14 @@ def weld_short_edges(verts, tris, limit):
         tris = tris[counts[inverse] % 2 == 1]
     used, inv = np.unique(tris, return_inverse=True)
     return verts[used], inv.reshape(-1, 3)
+
+
+def contacts(verts, tris):
+    """The ends of the edges that more than two triangles share, once the vertices are merged by position as a slicer does."""
+    uniq, inv = np.unique(verts.astype(np.float32), axis=0, return_inverse=True)
+    tris = inv[tris]
+    edges, count = np.unique(np.sort(np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]])), axis=1), axis=0, return_counts=True)
+    return uniq[edges[count > 2]].astype(np.float64)
 
 
 def write_stl(path, verts, tris):
@@ -172,51 +213,27 @@ def fuse(folder, log, progress):
     # ---- parts (metres) -----------------------------------------------------------------------------------------------
     progress("Building the solids")
     parts, kinds = [], Counter()
-    for n_solid, s in enumerate(plan["solids"]):
-        man = None
-        if s["kind"] != "mesh_roof":  # reconstructed volumes; details are added only where they are valid solids
-            volumes = [from_polygons(v) for v in s["volumes"]]
-            if all(v is not None for v in volumes):
-                man = m3.Manifold.batch_boolean(volumes, m3.OpType.Add)
-                for group, op in ((s["cuts"], m3.OpType.Subtract), (s["additions"], m3.OpType.Add)):
-                    for item in group:
-                        other = from_polygons(item)
-                        if other is None:
-                            issues.append(dict(id=s["id"], issue="a detail was not a closed solid: left out"))
-                        else:
-                            man = m3.Manifold.batch_boolean([man, other], op)
-            else:
-                issues.append(dict(id=s["id"], issue=f"{s['kind']}: a volume was not a closed solid" + ("; mesh roof used" if "window" in s else "; left out")))
-        if man is None and "window" in s:  # footprint walls, roof heights from the mesh
-            roof = F[f"roof_{n_solid}"]
-            n, m = roof.shape
-            i0, j0 = s["window"]
-            field = slab(corner(roof), lo[0] + (i0 + np.arange(n + 1)) * cell, lo[1] + (j0 + np.arange(m + 1)) * cell, s["bottom"])
-            cutter = from_polygons(s["cutter"])
-            man = field ^ cutter if field is not None and cutter is not None else from_polygons(s["block"])
-            kinds["mesh_roof"] += 1
-        elif man is not None:
-            kinds[s["kind"]] += 1
-        if man is None or man.is_empty():
+
+    def solids(name, items):
+        made = [from_polygons(item) for item in items]
+        if None in made:
+            issues.append(dict(id=name, issue="solid not closed: left out"))
+        return [man for man in made if man is not None]
+    for s in plan["solids"]:
+        man = m3.Manifold.batch_boolean([prism(item) for item in s["parts"]], m3.OpType.Add)
+        if man.is_empty():
             issues.append(dict(id=s["id"], issue="no valid solid: left out"))
             continue
-        parts.append(man)
-    for a in plan.get("aqueduct", []):
-        cut = failed = 0
-        for w in a["walls"]:
-            wall = from_polygons(w)
-            if wall is None:
-                issues.append(dict(id=f"aqueduct line {a['line']}", issue="wall segment not closed: left out"))
-                continue
-            arches = [from_polygons(c) for c in a["cutters"]]
-            failed += sum(x is None for x in arches)
-            arches = [x for x in arches if x is not None]
-            cut += len(arches)
-            parts.append(wall - m3.Manifold.batch_boolean(arches, m3.OpType.Add) if arches else wall)
-        kinds["aqueduct_wall"] += 1
-        say("aqueduct line", a["line"], "arch cutters", cut, "invalid", failed)
-    for t in plan["trunks"]:
-        parts.append(m3.Manifold.cylinder(t["z1"] - t["z0"], t["radius_bottom"], t["radius"], 10).translate([t["x"], t["y"], t["z0"]]))
+        # The balconies come after the parts are one solid (asking if it is empty computed it: Manifold is lazy). Their cuts in
+        # a wall would keep it from matching exactly the wall of the next part.
+        parts.append(m3.Manifold.batch_boolean([man, *map(prism, s["balconies"]), *solids(s["id"], s["towers"])], m3.OpType.Add))
+        kinds[s["kind"]] += 1
+    before = len(parts)
+    for s in plan["structures"]:
+        parts.append(m3.Manifold.batch_boolean(solids(s["id"], s["parts"]), m3.OpType.Add))
+        kinds[s["kind"]] += 1
+    structures = slice(before, len(parts))
+    parts += map(tree, plan["trunks"])
     kinds["trunk"] = len(plan["trunks"])
     say("parts", len(parts), dict(kinds), "issues", len(issues))
 
@@ -231,31 +248,49 @@ def fuse(folder, log, progress):
         ready.append((man.trim_by_plane([0, 0, 1], 0) if man.bounding_box()[2] < 0 else man, b))
 
     # ---- one height field: terrain + raw relief --------------------------------------------------------------------
+    step = int(F["field_step"])
+
+    def heights(field):
+        """The model mm of a field at the corners of its cells; coarser for small prints, with the highest cell of each block."""
+        if step > 1:
+            n_, m_ = (np.array(field.shape) // step) * step
+            field = field[:n_, :m_].reshape(n_ // step, step, m_ // step, step).max(axis=(1, 3))
+        return (corner(field) - base) * k
     H = F["terrain"].astype(float)
+    level = np.full(H.shape, -np.inf)
+    if plan["water"]:
+        # The water is cut in the land along its shores, down to its level. So each goes on a little beyond them, and the land is
+        # always higher: where the two surfaces were the same, the cut would keep all their triangles.
+        water, size = F["water"], 2 * (math.ceil(S["min_feature_m"] / cell) + 2 * step) + 1
+        land, level = (ndimage.maximum_filter(np.where(cells, H, -np.inf), size) for cells in (~water, water))
+        land = np.where(np.isfinite(land), np.maximum(land, H + .05), H + 1)
+        H, level = np.where(water, land, H), np.where(water, H, level)
     mask = F["relief_mask"]
     H[mask] = np.maximum(H[mask], F["relief_top"][mask])
-    step = int(F["field_step"])
-    if step > 1:  # coarser grid for small prints: keep the highest cell of each block
-        n_, m_ = (np.array(H.shape) // step) * step
-        H = H[:n_, :m_].reshape(n_ // step, step, m_ // step, step).max(axis=(1, 3))
     hcell = cell * step
-    HC = corner(H)
-    zmax = float((HC.max() - base) * k) + 200
+    HC = heights(H)
+    zmax = float(HC.max()) + 200
 
-    # ---- ways to engrave: one prism per layer (model mm) ---------------------------------------------------------------
-    way_layers = []
-    for layer in plan.get("ways") or []:
+    # ---- what is cut in the ground: one prism per layer of ways, one for the water, and the heights they go down to (model mm) --------
+    def prism_of(polygons):
         contours = []
-        for poly in layer["polygons"]:
+        for poly in polygons:
             for ring_xy, ccw in [(poly["exterior"], True)] + [(h, False) for h in poly["holes"]]:
                 r = (np.asarray(ring_xy, np.float64)[:-1] - (ex0, ey0)) * k
                 area2 = float((r[:, 0] * np.roll(r[:, 1], -1) - np.roll(r[:, 0], -1) * r[:, 1]).sum())
                 contours.append(r if (area2 > 0) == ccw else r[::-1])
-        if not contours:
-            continue
         section = m3.CrossSection(contours, m3.FillRule.Positive)
-        way_layers.append((section.extrude(zmax + 20).translate([0, 0, -5]), layer["depth_m"] * k))
-        say(f"{layer['layer']}: depth {layer['depth_m'] * k:.2f} mm, area {section.area() / 100:.1f} cm2")
+        return section.extrude(zmax + 20).translate([0, 0, -5]), section.area() / 100
+    level, cuts = heights(level), []
+    for layer in plan["ways"]:
+        if layer["polygons"]:
+            band, cm2 = prism_of(layer["polygons"])
+            cuts.append((band, np.maximum(HC - layer["depth_m"] * k, level)))  # on a low quay, no deeper than the water
+            say(f"{layer['layer']}: depth {layer['depth_m'] * k:.2f} mm, area {cm2:.1f} cm2")
+    if plan["water"]:
+        band, cm2 = prism_of(plan["water"])
+        cuts.append((band, np.maximum(level, -9)))
+        say(f"water: area {cm2:.1f} cm2")
 
     # ---- tiles ------------------------------------------------------------------------------------------------------
     report = dict(parts=len(parts), kinds=dict(kinds), issues=issues, tiles=[])
@@ -271,13 +306,12 @@ def fuse(folder, log, progress):
         ys = np.unique(np.r_[ty0, lo[1] + hcell * np.arange(math.ceil((ty0 - lo[1]) / hcell + 1e-6), math.floor((ty1 - lo[1]) / hcell - 1e-6) + 1), ty1])
         ii = np.clip(np.round((xs - lo[0]) / hcell).astype(int), 0, HC.shape[0] - 1)
         jj = np.clip(np.round((ys - lo[1]) / hcell).astype(int), 0, HC.shape[1] - 1)
-        body = slab((HC[np.ix_(ii, jj)] - base) * k, (xs - ex0) * k, (ys - ey0) * k, 0.0)
+        body = slab(HC[np.ix_(ii, jj)], (xs - ex0) * k, (ys - ey0) * k, 0.0)
         assert body is not None, "the terrain slab must be a valid solid"
         x0, x1, y0, y1 = (tx0 - ex0) * k, (tx1 - ex0) * k, (ty0 - ey0) * k, (ty1 - ey0) * k
-        for prism, depth in way_layers:
+        for band, lowered in cuts:
             # Engrave: remove what lies above the lowered terrain inside the bands (crisp edges, depth follows the slope).
-            lowered = slab((HC[np.ix_(ii, jj)] - base) * k - depth, (xs - ex0) * k, (ys - ey0) * k, -10.0)
-            body = body - (prism - lowered)
+            body = body - (band - slab(lowered[np.ix_(ii, jj)], (xs - ex0) * k, (ys - ey0) * k, -10.0))
         cutter = m3.Manifold.cube([x1 - x0, y1 - y0, zmax + 10]).translate([x0, y0, -5])
         if outline is not None:
             cutter = cutter ^ border
@@ -297,21 +331,39 @@ def fuse(folder, log, progress):
                 else:
                     here.append(piece)
         fused = m3.Manifold.batch_boolean([body] + here, m3.OpType.Add) if here else body
-        # Whatever does not hang together with the base would be printed in mid-air: only what stands on the plate is kept
-        # (one solid, or more where the border of a drawn area cuts the piece in two).
-        solids = sorted((fused ^ cutter).decompose(), key=lambda s: -s.volume())
-        standing = [s for s in solids if s.bounding_box()[2] < CLEAN]
-        floating = [s for s in solids if s.bounding_box()[2] >= CLEAN]
+
+        def goes_on(solid):  # in another piece, as the deck of a bridge does
+            b = solid.bounding_box()
+            beyond = b[0] < x0 + CLEAN and tx0 > ex0, b[3] > x1 - CLEAN and tx1 < ex1, b[1] < y0 + CLEAN and ty0 > ey0, b[4] > y1 - CLEAN and ty1 < ey1
+            return any(beyond) and any(not (solid ^ man).is_empty() for man, _ in ready[structures])
+        # Whatever does not hang together with the base would be printed in mid-air: only what stands on the plate is kept (one solid,
+        # or more where the border of a drawn area cuts the piece in two), and the stretch of a bridge that hangs between the pieces
+        # beside: it is printed on supports and glued to them.
+        standing, floating = [], []
+        for solid in sorted((fused ^ cutter).decompose(), key=lambda s: -s.volume()):
+            if solid.bounding_box()[2] < CLEAN:
+                standing.append(solid)
+            # A void closed on all sides has a negative volume: left out it is filled, and nothing is removed. What has no volume at all
+            # is a film between two surfaces that nearly coincide.
+            elif solid.volume() > CLEAN:
+                (standing if goes_on(solid) else floating).append(solid)
 
         def where(solid):  # in the millimetres of the piece
             b = solid.bounding_box()
             return dict(x=round((b[0] + b[3]) / 2 - x0, 1), y=round((b[1] + b[4]) / 2 - y0, 1), z=[round(b[2], 2), round(b[5], 2)],
                         size=[round(b[3] - b[0], 2), round(b[4] - b[1], 2)], mm3=round(solid.volume(), 2))
-        main = standing[0] if len(standing) == 1 else m3.Manifold.batch_boolean(standing, m3.OpType.Add)
-        result = main.translate([-x0, -y0, 0]).simplify(CLEAN)
-        mesh = result.to_mesh64()
-        # Intersection curves leave edges far shorter than single precision can represent: weld them while still in doubles.
-        verts, tris = weld_short_edges(np.asarray(mesh.vert_properties)[:, :3], np.asarray(mesh.tri_verts), CLEAN)
+        result = standing[0] if len(standing) == 1 else m3.Manifold.batch_boolean(standing, m3.OpType.Add)
+        for _ in range(5):
+            progress("Fusing and checking the pieces", number, len(plan["tiles"]))  # a long step: a chance to stop it here too
+            mesh = result.translate([-x0, -y0, 0]).simplify(CLEAN).to_mesh64()
+            # Intersection curves leave edges far shorter than single precision can represent: weld them while still in doubles.
+            verts, tris = weld_short_edges(np.asarray(mesh.vert_properties)[:, :3], np.asarray(mesh.tri_verts), CLEAN)
+            touching = contacts(verts, tris)
+            if not len(touching):
+                break
+            # Where the model touches itself along an edge only, a thread around that edge makes it one solid.
+            threads = [m3.Manifold.hull_points(np.concatenate([end + THREAD * CUBE for end in edge]) + [x0, y0, 0]) for edge in touching]
+            result = m3.Manifold.batch_boolean([result, *threads], m3.OpType.Add) ^ cutter
         final = manifold(verts, tris)
         path = folder / f"{tile['name']}.tmp"
         write_stl(path, verts.astype(np.float32), tris)

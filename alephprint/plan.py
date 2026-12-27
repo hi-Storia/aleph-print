@@ -3,14 +3,13 @@
 Everything is derived from three print parameters: model width (mm), nozzle (mm), bed (mm).
   scale        = width / real width of the area
   min feature  = 2 nozzle widths, converted to metres: smaller details are dropped, not approximated
-  tiles        = fewest equal tiles that fit the bed
+  tiles        = fewest tiles that fit the bed: equal, but for the cuts that move aside to spare a bridge
 
-Layers: terrain slab (flat bottom), buildings (hybrid reconstruction, or OSM footprint + mesh height when the
-reconstruction is rejected), raw relief kept from the mesh (aqueduct, unmapped structures), tree trunks.
+Layers: terrain slab (flat bottom) with the water cut in it (water.py), buildings (buildings.py), aqueducts and bridges (structures.py),
+raw relief kept from the mesh where it is none of these, trees.
 """
 import json
 import math
-import xml.etree.ElementTree as ET
 from dataclasses import asdict
 
 import numpy as np
@@ -19,21 +18,71 @@ from scipy import ndimage
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
-from . import aqueduct as aq_model
-from .capture import lonlat_to_enu, osm_buildings, outline
-from .reconstruct import build_plan, prism
-from .stepped import stepped_roof
+from . import bridges, structures, towers
+from .buildings import mapped, on_deck, onto_mesh, unmapped
+from .capture import Map, footprints, outline
+from .scene import Scene
+from .terrain import LOWEST
+
+
+MAX_SPAN = 20  # mm that a printer lays in the air between two supports
+
+
+def at_least(mask, cells):
+    """The connected areas of a mask that have that many cells."""
+    label = ndimage.label(mask)[0]
+    return mask & (np.bincount(label.ravel()) >= cells)[label]
+
+
+def rings(polygons):
+    """Polygons as plan.json holds them."""
+    return [dict(exterior=np.array(g.exterior.coords).tolist(), holes=[np.array(h.coords).tolist() for h in g.interiors]) for g in polygons]
+
+
+def divide(low, high, n, most, through):
+    """The borders of n pieces along a side: equal ones, unless a cut goes through less of the bridges a little aside, where no piece
+    is longer than most. A metre of bridge is worth moving it by ten. through: the metres of bridge at a place."""
+    even, room = [low + (high - low) * i / n for i in range(n + 1)], (most - (high - low) / n) / (2 if n > 2 else 1)
+    steps = sorted(range(-int(room), int(room) + 1), key=abs)
+    return [even[0], *(at + min(steps, key=lambda step: through(at + step) + abs(step) / 10) for at in even[1:-1]), even[-1]]
+
+
+def crowns(tree, height, room, cell, trunk, progress):
+    """Where crowns fill the cells of trees: (i, j, height, radius) of each, in metres; room is the distance from the
+    nearest wall, trunk the radius of the trunks.
+
+    The first ones stand where the trees are widest, the next ones in what is still free, until nothing is left that is one
+    and a half times as wide as a trunk. The canopy is irregular: a crown goes a little beyond the nearest edge of it, but not
+    into a wall, so that the roofs stay as they are.
+    """
+    free, found = tree.copy(), []
+    while True:
+        progress("Adding relief, roads and trees")
+        depth = ndimage.distance_transform_edt(np.pad(free, 1))[1:-1, 1:-1] * cell
+        widest = (depth >= 1.5 * trunk) & (depth == ndimage.maximum_filter(depth, size=int(3 * trunk / cell) | 1))
+        if not widest.any():
+            return found
+        for i, j in zip(*np.nonzero(widest)):
+            if not free[i, j]:
+                continue  # taken by the crown before
+            n = int(1.3 * depth[i, j] / cell) + 1
+            window = tuple(slice(max(at - n, 0), min(at + n + 1, size)) for at, size in zip((i, j), tree.shape))
+            east, north = np.ogrid[window]
+            away = np.hypot(east - i, north - j) * cell
+            h = float(height[window][(away <= depth[i, j] / 2) & tree[window]].max())
+            radius = min(1.3 * float(depth[i, j]), float(room[i, j]), trunk + .45 * h)  # wider, it would not stand on its own while it is printed
+            found.append((i, j, h, radius))
+            free[window] &= away > radius
 
 
 def make_plan(capture, out, p, log, progress):
     """Write the print plan for the capture into out/print_<tag>/ and return that folder."""
-    osm_path = capture / "map.osm"
-    R = np.load(out / "rasters.npz")
-    dsm, terrain, green, lo, CELL = R["dsm"], R["terrain"], R["green"], R["lo"], float(R["cell"])
+    progress("Rebuilding the buildings")
+    scene = Scene(out)
+    dsm, terrain, green, lo, CELL = scene.heights, scene.terrain, scene.green, scene.lo, scene.cell
     extras = json.loads((out / "extras.json").read_text())
-    scene = np.load(out / "scene.npz")
-    P, T = scene["P"], scene["T"]
-    ndsm = dsm - terrain
+    osm = Map(extras, capture / "map.osm")
+    ndsm = np.where(scene.water, 0, dsm - terrain)  # boats and waves are not printed
     shape = np.array(dsm.shape)
 
     # ---- print parameters -> scale, level of detail, tiles ---------------------------------------------
@@ -48,10 +97,15 @@ def make_plan(capture, out, p, log, progress):
     for bx, by in (p.plate, p.plate[::-1]):
         nx, ny = math.ceil(size_mm[0] / bx - 1e-9), math.ceil(size_mm[1] / by - 1e-9)
         if best is None or nx * ny < best[0] * best[1]:
-            best = (nx, ny)
+            best, longest = (nx, ny), np.array([bx, by]) / mm_per_m
     nx, ny = best if p.split == "auto" else (1, 1)
-    tiles = [dict(name=f"tile_r{j + 1}_c{i + 1}" if p.split == "auto" else "model", x=[x0 + (x1 - x0) * i / nx, x0 + (x1 - x0) * (i + 1) / nx],
-                  y=[y0 + (y1 - y0) * j / ny, y0 + (y1 - y0) * (j + 1) / ny]) for j in range(ny) for i in range(nx)]
+    measured, pylons, raised = structures.surveyed(out)
+    below = shapely.union_all([bridges.footprint(one["sides"]) for one in measured if one["z"] is not None])
+    spared = below.union(shapely.union_all([LineString(pylon[:, :2]).buffer(10) for pylon in pylons]))  # cut, a pylon would lose what leans over the border
+    east = divide(x0, x1, nx, longest[0], lambda at: LineString([(at, y0), (at, y1)]).intersection(spared).length)
+    north = divide(y0, y1, ny, longest[1], lambda at: LineString([(x0, at), (x1, at)]).intersection(spared).length)
+    tiles = [dict(name=f"tile_r{j + 1}_c{i + 1}" if p.split == "auto" else "model", x=east[i:i + 2], y=north[j:j + 2]) for j in range(ny) for i in range(nx)]
+    tile_mm = [float(np.diff(side).max() * mm_per_m) for side in (east, north)]
     # The captured area: the whole rectangle, or the drawn polygon. There is no mesh beyond it, so the model ends there.
     area = box(x0, y0, x1, y1)
     ring = outline(capture, extras)
@@ -65,193 +119,74 @@ def make_plan(capture, out, p, log, progress):
     base_bottom = float(terrain.min() - (p.base_mm + max(engrave.values())) / mm_per_m)
     base_tag = f"{p.width_mm:g}mm_n{p.nozzle:g}"
     tag = base_tag + ("_ways" + "_".join(f"{n[0]}{v:g}" for n, v in engrave.items() if v > 0) if any(engrave.values()) else "") \
-        + ("_whole" if p.split == "none" else "")
+        + ("_crowns" if p.trees == "crowns" else "") + ("_whole" if p.split == "none" else "")
     folder = out / f"print_{tag}"
     log("folder:", folder.name)
     log(f"scale 1:{1000 / mm_per_m:.0f}  ({mm_per_m:.3f} mm per metre); model {size_mm[0]:.0f} x {size_mm[1]:.0f} mm; "
-          f"{nx} x {ny} tiles of {size_mm[0] / nx:.0f} x {size_mm[1] / ny:.0f} mm; min feature {min_feature:.2f} m ({2 * p.nozzle:.1f} mm)")
+          f"{nx} x {ny} tiles of up to {tile_mm[0]:.0f} x {tile_mm[1]:.0f} mm; min feature {min_feature:.2f} m ({2 * p.nozzle:.1f} mm)")
     if p.split == "none" and (best != (1, 1)):
         log(f"not split: the model is larger than the bed ({p.bed} mm) and must be cut in the slicer; automatic tiling would use {best[0]} x {best[1]}")
 
-
-    def cells(points):
-        ij = ((np.asarray(points) - lo) / CELL).astype(int)
-        return np.clip(ij[:, 0], 0, shape[0] - 1), np.clip(ij[:, 1], 0, shape[1] - 1)
-
-
-    def rasterize(poly):
-        """Boolean window mask of a polygon on the raster: (slices, mask)."""
-        if poly.is_empty:
-            return None, None
-        bx0, by0, bx1, by1 = poly.bounds
-        i0, j0 = np.maximum(((np.array([bx0, by0]) - lo) / CELL).astype(int), 0)
-        i1, j1 = np.minimum(((np.array([bx1, by1]) - lo) / CELL).astype(int) + 2, shape)
-        if i1 <= i0 or j1 <= j0:
-            return None, None
-        gx, gy = np.meshgrid(lo[0] + (np.arange(i0, i1) + .5) * CELL, lo[1] + (np.arange(j0, j1) + .5) * CELL, indexing="ij")
-        return (slice(i0, i1), slice(j0, j1)), shapely.contains_xy(poly, gx, gy)
-
-
-    REGULAR_MIN = 0.65  # share of the roof within 0.5 m of the regular model needed to accept it
-    dsm_smooth = ndimage.median_filter(dsm, size=3)
-
-
-    def sample_scene(xy):
-        i, j = np.clip(((xy - lo) / CELL).astype(int), 0, shape - 1).transpose(2, 0, 1)
-        return dsm_smooth[i, j], green[i, j]
-
-
     # ---- buildings ------------------------------------------------------------------------------------
-    buildings = [b for b in osm_buildings(extras, osm_path) if "building" in b["tags"]]
-    if p.only:
-        buildings = [b for b in buildings if b["id"] in p.only.split(",")]
-    centroids = P[T].mean(1)
-    # --reuse: building reconstructions depend only on width and nozzle, so any run with the same two can provide them.
-    plans = [path for path in out.glob(f"print_{base_tag}*/plan.json") if path.parent.name[len(f"print_{base_tag}"):][:1] in ("", "_")]
-    plans.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    reusable = next((path for path in plans if p.only == json.loads(path.read_text())["summary"]["params"]["only"]), None) if p.reuse else None
-    previous = json.loads(reusable.read_text()) if reusable else None
-    if previous is not None:
-        old_solids = {s["id"]: s for s in previous["solids"]}
-        old_report = {r["id"]: r for r in previous["report"] if r["mode"] != "skipped"}
-    solids, report, roofs, building_mask = [], [], {}, np.zeros(shape, bool)
-    rng = np.random.default_rng(0)  # one per plan: the same capture gives the same model, however many were made before
-    for done, b in enumerate(buildings):
-        progress("Rebuilding the buildings", done, len(buildings))
-        poly = Polygon(b["ring"], b["holes"]).buffer(0)
-        if poly.geom_type != "Polygon" or poly.is_empty:
-            report.append(dict(id=b["id"], mode="skipped", reason="invalid OSM polygon"))
-            continue
-        if poly.intersection(area).area < .3 * poly.area:
-            report.append(dict(id=b["id"], mode="skipped", reason="mostly outside the area"))
-            continue
-        sl, mask = rasterize(poly)
-        if sl is None or mask.sum() < 8:
-            report.append(dict(id=b["id"], mode="skipped", reason="too small"))
-            continue
-        building_mask[sl] |= ndimage.binary_dilation(mask, iterations=int(1.5 / CELL))
-        inner = ndimage.binary_erosion(mask, iterations=2)
-        inner = inner if inner.sum() >= 8 else mask
-        height = float(np.median(ndsm[sl][inner]))
-        ground, low = float(np.median(terrain[sl][mask])), float(terrain[sl][mask].min())
-        short = min(np.linalg.norm(np.diff(np.array(poly.minimum_rotated_rectangle.exterior.coords)[:3], axis=0), axis=1))
-        entry = dict(id=b["id"], area=poly.area, height=height)
-        if height < 2.5:
-            report.append(dict(**entry, mode="skipped", reason="no relief in the mesh (under 2.5 m)"))
-            continue
-        if short < min_feature or height < min_feature:
-            report.append(dict(**entry, mode="skipped", reason="smaller than the printable feature"))
-            continue
-        bottom = low - 1.0
-        reason = None
-        if previous is not None:  # reuse the reconstruction verdicts; the cheap fallback below is recomputed
-            if b["id"] not in old_report:
-                continue
-            if old_report[b["id"]]["mode"] == "hybrid":
-                solids.append(old_solids[b["id"]])
-                report.append(old_report[b["id"]])
-                continue
-            reason = old_report[b["id"]]["reason"]
-        try:
-            if reason is not None:
-                raise ValueError(reason)
-            bx0, by0, bx1, by1 = poly.buffer(6).bounds
-            sel = (centroids[:, 0] > bx0) & (centroids[:, 0] < bx1) & (centroids[:, 1] > by0) & (centroids[:, 1] < by1)
-            used, inv = np.unique(T[sel], return_inverse=True)
-            plan = build_plan(P[used], inv.reshape(-1, 3), rng, b["ring"], b["holes"], ground=ground, bottom=bottom, min_feature=min_feature, name=b["id"])
-            if not plan["quality"]["accepted"]:
-                reason = f"rejected: IoU {plan['quality']['iou_with_osm']:.2f}, roof within 30 cm {plan['quality']['roof_within_30cm']:.2f}"
-        except Exception as error:  # the fallback below is the designed answer to any failure
-            reason = reason or f"failed: {error}"
-        if reason is None:
-            solids.append(dict(id=b["id"], kind="hybrid", volumes=[dict(verts=v["verts"], faces=v["faces"]) for v in plan["volumes"]],
-                               cuts=[dict(verts=c["verts"], faces=c["faces"]) for c in plan["cuts"]],
-                               additions=[dict(verts=c["verts"], faces=c["faces"]) for c in plan["additions"] + plan["balconies"]]))
-            report.append(dict(**entry, mode="hybrid", **plan["quality"], volumes=len(plan["volumes"]), roof_planes=sum(len(v["roof"]) for v in plan["volumes"]),
-                               balconies=len(plan["balconies"]), roof_features=len(plan["cuts"]) + len(plan["additions"]),
-                               dropped_for_scale=len(plan["dropped_for_scale"]), sides_from_osm=plan["footprint"]["sides_from_osm"]))
-        else:
-            # Fallback: clean vertical walls from the OSM footprint, roof heights straight from the mesh (no fitted planes).
-            # Near the footprint edge the mesh already slopes to the ground (leaning walls, ~1 m misregistration):
-            # trust only roof cells well inside the footprint and extend them out to the wall line.
-            roofish = mask & (green[sl] <= .5) & (ndsm[sl] > max(2.5, .25 * height))
-            clear = ndimage.binary_erosion(roofish, iterations=int(1.5 / CELL))
-            clear = clear if clear.sum() >= 8 else roofish if roofish.sum() >= 8 else mask
-            nearest = ndimage.distance_transform_edt(~clear, return_distances=False, return_indices=True)
-            roof = np.maximum(ndimage.median_filter(dsm[sl], size=5)[tuple(nearest)], ground + 2)
-            top = float(np.median(dsm[sl][inner]))
-            tall, _ = prism(poly, lambda xy: np.full(len(xy), float(roof.max() + 5)), bottom)
-            verts, faces = prism(poly, lambda xy: np.full(len(xy), top), bottom)
-            roofs[f"roof_{len(solids)}"] = roof
-            spare = dict(window=[int(sl[0].start), int(sl[1].start)], bottom=bottom, cutter=dict(verts=tall, faces=faces), block=dict(verts=verts, faces=faces))
-            # First choice: regular roof by parts (flat, single slope, gable, hip); the raw mesh roof stays as the spare.
-            try:
-                regular = stepped_roof(poly, sample_scene, ground, bottom, height, min_feature)
-            except Exception as error:
-                regular = None
-                reason += f"; regular roof failed: {error}"
-            spread = float(np.percentile(dsm[sl][inner], 90) - np.percentile(dsm[sl][inner], 10))
-            if regular is not None and regular["quality"] >= REGULAR_MIN:
-                solids.append(dict(id=b["id"], kind="regular_roof", volumes=regular["volumes"], cuts=[], additions=[], **spare))
-                report.append(dict(**entry, mode="regular_roof", reason=reason, roof_within_50cm=regular["quality"], roof_median_abs_m=regular["median_abs_m"],
-                                   parts=regular["parts"]))
-            else:
-                solids.append(dict(id=b["id"], kind="mesh_roof", volumes=[dict(verts=verts, faces=faces)], cuts=[], additions=[], **spare))
-                report.append(dict(**entry, mode="mesh_roof", reason=reason, roof_spread_p10_p90=spread,
-                                   regular_roof_within_50cm=None if regular is None else regular["quality"]))
+    known = footprints(osm)
+    outlines = structures.beside(measured, onto_mesh(np.array(list(known.values()), dtype=object), scene), scene, LOWEST)
+    lone = towers.lone(osm.places, outlines, scene, min_feature)
+    known, outlines = known | lone, np.append(outlines, list(lone.values()))
+    near = area.buffer(.5)  # the border is cut later, across the solids
+    hidden = structures.hidden(measured, outlines, scene).buffer(-.5)
+    reach = near.difference(hidden)
+    here = {name: outline for name, outline in zip(known, outlines) if outline.intersects(area) and (not p.only or name in p.only.split(","))}
+    decks = {list(known)[k]: deck for k, deck in structures.carried(measured, outlines, scene, LOWEST).items()}
+    solids, report, building_mask = mapped({name: outline for name, outline in here.items() if name not in decks}, scene, reach, min_feature, progress)
+    above, above_report, covered = mapped({name: outline for name, outline in here.items() if name in decks}, scene, near, min_feature, progress, decks)
+    for solid in above:
+        solid["parts"] = on_deck(solid["parts"], decks[solid["id"]], hidden)
+    solids, report, building_mask = solids + [solid for solid in above if solid["parts"]], report + above_report, building_mask | covered
 
-    progress("Rebuilding the buildings", len(buildings), len(buildings))
-
-    # ---- raw relief kept from the mesh: aqueduct and unmapped structures -----------------------------------
+    # ---- raw relief kept from the mesh: structures that OSM does not have -----------------------------------
     progress("Adding relief, roads and trees")
-    root = ET.parse(osm_path).getroot()
-    nodes = {n.get("id"): (float(n.get("lat")), float(n.get("lon"))) for n in root.iter("node")}
-    aqueduct = []
-    for way in root.iter("way"):
-        tags = {t.get("k"): t.get("v") for t in way.iter("tag")}
-        if tags.get("historic") == "aqueduct":
-            ll = np.array([nodes[nd.get("ref")] for nd in way.iter("nd") if nd.get("ref") in nodes])
-            e, n = lonlat_to_enu(ll[:, 0], ll[:, 1], extras["latitude"], extras["longitude"], extras["radius"])
-            aqueduct.append(LineString(np.stack((e, n), axis=1)))
-    aq_mask = np.zeros(shape, bool)
-    if aqueduct:
-        sl, m = rasterize(unary_union(aqueduct).buffer(4).intersection(area.buffer(5)))
-        if sl is not None:
-            aq_mask[sl] = m
-    top_surface = ndimage.median_filter(dsm, size=3)
     # Built relief has smooth tops, canopies are rough (many dark trees fail the colour test): keep smooth cores
     # and regrow them by 2 m inside the candidates, so that edges of structures are not lost.
     rough = ndimage.uniform_filter(np.abs(dsm - ndimage.gaussian_filter(dsm, 2)), size=5)
-    candidates = (ndsm > 2) & ~building_mask
-    core = ndimage.binary_opening(candidates & (green <= .5) & (rough <= .25), structure=np.ones((3, 3)))
-    lab, count = ndimage.label(core)
-    sizes = ndimage.sum(core, lab, np.arange(1, count + 1)) * CELL * CELL
-    core = np.isin(lab, 1 + np.flatnonzero(sizes >= 20))
+    candidates = (ndsm > LOWEST) & ~building_mask
+    core = at_least(ndimage.binary_opening(candidates & (green <= .5) & (rough <= .25), structure=np.ones((3, 3))), 20 / CELL ** 2)
     relief = ndimage.binary_dilation(core, iterations=int(2 / CELL), mask=candidates & (green <= .5))
     lab, count = ndimage.label(relief)
-    sizes = ndimage.sum(relief, lab, np.arange(1, count + 1)) * CELL * CELL
     # Smooth-topped trees (umbrella pines) pass the roughness test: drop components that are partly green as a whole.
-    greenish = ndimage.mean(green, lab, np.arange(1, count + 1)) >= .15
-    keep = np.isin(lab, 1 + np.flatnonzero((sizes >= max(30, (3 * min_feature) ** 2)) & ~greenish))
-    canopy = np.isin(lab, 1 + np.flatnonzero(greenish))
-    # The aqueduct is modelled apart (aqueduct.py): a regular wall with the arches measured in the mesh as boolean cutters.
-    # Lines that cannot be modelled stay as raw relief.
-    aqueduct_solids, aqueduct_report, modelled = [], [], np.zeros(shape, bool)
-    for k, analysis in aq_model.surveyed(out):
-        built = aq_model.build(k, analysis, terrain, lo, CELL, min_feature=min_feature)
-        if not built["walls"]:
-            continue
-        aqueduct_solids.append(dict(line=k, walls=[dict(verts=w["verts"], faces=w["faces"]) for w in built["walls"]], cutters=built["cutters"]))
-        aqueduct_report.append(built["report"])
-        sl, m = rasterize(built["line"].buffer(5).intersection(area.buffer(5)))
-        if sl is not None:
-            modelled[sl] |= m
-    aq = aq_mask & ~modelled & (ndsm > 1) & (green <= .6) & ~building_mask
-    relief_mask = (keep & ~modelled) | aq
-    if min_feature > 0:  # drop what is thinner than the printable feature
-        k = max(1, int(round(min_feature / CELL)))
-        if k > 1:
-            relief_mask = ndimage.binary_opening(relief_mask, structure=np.ones((k, k))) | (aq & (k <= 4))
+    canopy = np.isin(lab, 1 + np.flatnonzero(ndimage.mean(green, lab, np.arange(1, count + 1)) >= .15))
+    smallest = max(30, (3 * min_feature) ** 2) / CELL ** 2  # cells of raw relief worth printing
+    keep = at_least(relief & ~canopy, smallest)
+    # Aqueducts and bridges are modelled apart (structures.py): walls, decks, piers and pylons.
+    built, built_report, supports, ground = [], [], [], []
+    borders = shapely.union_all([area.boundary, *(box(t["x"][0], t["y"][0], t["x"][1], t["y"][1]).boundary for t in tiles)])
+    for k, one in enumerate(measured):
+        kind, middle = "aqueduct" if one["z"] is None else "bridge", one["sides"].mean(axis=0)
+        parts, covered, spans = structures.build(one, min_feature, MAX_SPAN / mm_per_m)
+        if not parts:
+            continue  # smaller than the printable feature
+        built.append(dict(id=f"{kind} {k}", kind=kind, parts=parts))
+        openings = [round((last - first) * structures.CELL * mm_per_m, 1) for first, last in spans]
+        built_report.append(dict(kind=kind, length_m=len(middle) * structures.CELL, height_m=float(one["shape"].bounds[3] - one["ground"].min()), openings_mm=openings))
+        # An opening cut by the border of a piece has only one side to rest on, until the pieces are joined.
+        supports += [mm for mm, (first, last) in zip(openings, spans) if mm > MAX_SPAN or LineString(middle[first:last + 1]).intersects(borders)]
+        ground.append(covered)
+    thickness = max(2.0, 5 * p.nozzle) / mm_per_m
+    for k, pylon in enumerate(pylons):
+        built.append(dict(id=f"pylon {k}", kind="pylon", parts=[bridges.cone(pylon, thickness / 2, min_feature / 2)]))
+        ground.append(LineString(pylon[:, :2]).buffer(thickness / 2))
+    modelled = np.zeros(shape, bool)
+    if built:
+        window, inside = scene.window(shapely.union_all(ground).buffer(2).intersection(area.buffer(5)))
+        modelled[window] = inside
+    keep &= ~modelled
+    # What proves to be a building is modelled like the others; the rest is printed as the mesh shows it.
+    gone = {entry["id"] for entry in report if entry.get("absent")}
+    more, more_report, covered = unmapped(keep, outlines[[name not in gone for name in known]], scene, reach, min_feature, progress)
+    solids, report, building_mask = solids + more, report + more_report, building_mask | covered
+    relief_mask = at_least(keep & ~covered, smallest)
+    k = max(1, int(round(min_feature / CELL)))
+    if k > 1:  # drop what is thinner than the printable feature
+        relief_mask = ndimage.binary_opening(relief_mask, structure=np.ones((k, k)))
     for _ in range(10):  # no cells touching only by a corner (keeps the solid manifold)
         a, b_, c, d = relief_mask[:-1, :-1], relief_mask[1:, :-1], relief_mask[:-1, 1:], relief_mask[1:, 1:]
         bad = (a & d & ~b_ & ~c) | (b_ & c & ~a & ~d)
@@ -260,63 +195,57 @@ def make_plan(capture, out, p, log, progress):
         i, j = np.nonzero(bad)
         relief_mask[i, j] = relief_mask[i + 1, j] = relief_mask[i, j + 1] = relief_mask[i + 1, j + 1] = True
     lab2, count2 = ndimage.label(relief_mask)
-    relief_stats = dict(components=int(count2), area_m2=float(relief_mask.sum() * CELL * CELL), aqueduct_area_m2=float((relief_mask & aq_mask).sum() * CELL * CELL),
-                        unmapped_area_m2=float((relief_mask & ~aq_mask).sum() * CELL * CELL))
+    relief_stats = dict(components=int(count2), area_m2=float(relief_mask.sum() * CELL * CELL))
 
     # ---- ways from OSM: bands to engrave in the terrain, in three layers with their own depth ------------------------
+    progress("Adding relief, roads and trees")
     # roads     = carriageways (highway = secondary ... service)
     # paths     = footpaths, cycleways, steps, pedestrian streets and squares
     # sidewalks = footways tagged footway=sidewalk (only those drawn in OSM; sidewalks noted as a tag on a road are not drawn)
-    # Widths are assumed from the class unless OSM gives width or lanes; a band is never narrower than the printable feature.
-    WAY_WIDTH = dict(motorway=12, trunk=10, primary=9, secondary=8, tertiary=7, residential=6, unclassified=6, living_street=6, service=4,
-                     pedestrian=4, cycleway=2.5, footway=2, path=2, track=2.5, steps=2, sidewalk=1.5)
-    WAY_WIDTH.update(p.widths)
+    # Widths are those of the options unless OSM gives width or lanes; a band is never narrower than the printable feature.
+    way_width = p.widths
     LAYER_OF = dict(pedestrian="paths", cycleway="paths", footway="paths", path="paths", track="paths", steps="paths", sidewalk="sidewalks")
     ways, way_stats = [], {}
     if any(engrave.values()):
         bands = dict(roads=[], paths=[], sidewalks=[])
         counts = dict(roads={}, paths={}, sidewalks={})
-        for way in root.iter("way"):
-            tags = {t.get("k"): t.get("v") for t in way.iter("tag")}
+        raised = raised.buffer(.3)
+        for tags, _, xy in osm.ways.values():
             kind = tags.get("highway")
             if kind == "footway" and tags.get("footway") == "sidewalk":
                 kind = "sidewalk"
-            if kind not in WAY_WIDTH or tags.get("tunnel") in ("yes", "building_passage") or tags.get("footway") == "crossing":
+            if kind not in way_width or tags.get("tunnel") in ("yes", "building_passage") or tags.get("footway") == "crossing":
                 continue
             layer = LAYER_OF.get(kind, "roads")
-            if engrave[layer] <= 0:
+            if engrave[layer] <= 0 or len(xy) < 2:
                 continue
-            ll = np.array([nodes[nd.get("ref")] for nd in way.iter("nd") if nd.get("ref") in nodes])
-            if len(ll) < 2:
-                continue
-            e, n = lonlat_to_enu(ll[:, 0], ll[:, 1], extras["latitude"], extras["longitude"], extras["radius"])
-            xy = np.stack((e, n), axis=1)
             if tags.get("area") == "yes" and len(xy) >= 4 and np.allclose(xy[0], xy[-1]):
                 band = Polygon(xy).buffer(0)
             else:
                 try:
                     width = float(tags["width"])
                 except (KeyError, ValueError):
-                    width = float(tags["lanes"]) * 3.2 if layer == "roads" and tags.get("lanes", "").isdigit() else WAY_WIDTH[kind]
-                band = LineString(xy).buffer(max(width, min_feature) / 2, cap_style="round", join_style="round")
+                    width = float(tags["lanes"]) * 3.2 if layer == "roads" and tags.get("lanes", "").isdigit() else way_width[kind]
+                line = LineString(xy).difference(raised)  # a deck is on the bridge, not on the ground
+                band = line.buffer(max(width, min_feature) / 2, cap_style="round", join_style="round")
             if band.intersects(area):
                 bands[layer].append(band)
                 counts[layer][kind] = counts[layer].get(kind, 0) + 1
-        footprints = unary_union([Polygon(b["ring"], b["holes"]).buffer(0).buffer(.5) for b in buildings])
+        walls = unary_union(shapely.buffer(outlines, .5))
         # Layers may overlap: where they do, the deeper cut wins. They are not trimmed against each other, because bands
         # that only touch along a border would leave zero-thickness walls.
         for layer in sorted(bands, key=lambda name: -engrave[name]):
             if not bands[layer]:
                 continue
-            net = unary_union(bands[layer]).intersection(area.buffer(2)).difference(footprints).buffer(-.05).buffer(.05).simplify(.1)
+            net = unary_union(bands[layer]).intersection(area.buffer(2)).difference(walls).buffer(-.05).buffer(.05).simplify(.1)
             polys = [g for g in getattr(net, "geoms", [net]) if g.geom_type == "Polygon" and g.area > max(4.0, min_feature ** 2)]
-            ways.append(dict(layer=layer, depth_m=engrave[layer] / mm_per_m, polygons=[dict(exterior=np.array(g.exterior.coords).tolist(),
-                                                                                           holes=[np.array(h.coords).tolist() for h in g.interiors]) for g in polys]))
+            ways.append(dict(layer=layer, depth_m=engrave[layer] / mm_per_m, polygons=rings(polys)))
             way_stats[layer] = dict(depth_mm=engrave[layer], ways=counts[layer], area_m2=float(sum(g.area for g in polys)))
 
-    # ---- trees -> trunks -----------------------------------------------------------------------------------
+    # ---- trees -> trunks, with their crowns if asked ---------------------------------------------------------
+    progress("Adding relief, roads and trees")
     trunks = []
-    if p.trees == "trunks":
+    if p.trees != "none":
         diameter_mm = max(2.0, 5 * p.nozzle)
         spacing = max(5.0, 2.5 * diameter_mm / mm_per_m)
         smooth = ndimage.gaussian_filter(ndsm, sigma=1 / CELL)
@@ -324,35 +253,44 @@ def make_plan(capture, out, p, log, progress):
         tree = ndimage.binary_opening(tree, structure=np.ones((5, 5)))
         peaks = (ndimage.maximum_filter(smooth, size=int(spacing / CELL) | 1) == smooth) & tree
         inner_area = area.buffer(-1)
-        for i, j in zip(*np.nonzero(peaks)):
+        radius, flare = diameter_mm / mm_per_m / 2, p.trunk_flare_mm / mm_per_m / 2
+        whole = p.trees == "crowns"
+        room = ndimage.distance_transform_edt(~(building_mask | modelled | relief_mask)) * CELL
+        for i, j, h, wide in crowns(tree, smooth, room, CELL, radius, progress) if whole else [(i, j, float(smooth[i, j]), 0) for i, j in zip(*np.nonzero(peaks))]:
             x, y = lo + (np.array([i, j]) + .5) * CELL
-            h = float(smooth[i, j])
-            if not shapely.contains_xy(inner_area, x, y) or .55 * h * mm_per_m < 2.0:
+            if not shapely.contains_xy(inner_area, x, y) or (1 if whole else .55) * h * mm_per_m < 2.0:
                 continue
             # A cone, wider at the ground where a touch breaks a cylinder; the buried metre continues the same slope.
             ground, top = float(terrain[i, j]), float(terrain[i, j] + .55 * h)
-            radius, flare = diameter_mm / mm_per_m / 2, p.trunk_flare_mm / mm_per_m / 2
             trunks.append(dict(x=float(x), y=float(y), z0=ground - 1, z1=top, radius=float(radius),
                                radius_bottom=float(radius + flare * (top - ground + 1) / (top - ground)), tree_height=h))
+            if whole:
+                # Below it widens at 45 degrees, to print without supports, and leaves a quarter of the tree as bare trunk; above it is a dome.
+                widest = ground + max(.55 * h, .25 * h + wide - radius)
+                trunks[-1].update(z1=widest, crown=dict(radius=wide, z0=widest - wide, z1=widest, z2=ground + h))
 
     # ---- fields for fuse.py ------------------------------------------------------------------------------
+    progress("Adding relief, roads and trees")
     step = int(np.clip(round(detail / CELL), 1, 8))  # height-field step in raster cells: about one nozzle width, 0.5 m at best
+    water = scene.shore.intersection(area.buffer(5))
+    for side in (min_feature / 2, -min_feature / 2):  # what is narrower than the printable feature goes: piers, then channels
+        water = water.buffer(side, join_style="mitre").buffer(-side, join_style="mitre")
     folder.mkdir(exist_ok=True)
     (folder / "build.json").unlink(missing_ok=True)  # not a finished model any more: the process may be killed at any point from here
-    np.savez_compressed(folder / "fields.npz", terrain=terrain, relief_mask=relief_mask, relief_top=top_surface, field_step=step, lo=lo, cell=CELL, **roofs)
-    modes = {m: sum(r["mode"] == m for r in report) for m in ("hybrid", "regular_roof", "mesh_roof", "skipped")}
+    np.savez_compressed(folder / "fields.npz", terrain=terrain, relief_mask=relief_mask, relief_top=scene.top, water=scene.water, field_step=step, lo=lo, cell=CELL)
+    modes = {m: sum(r["mode"] == m for r in report) for m in ("roof", "block", "skipped", "unmapped")}
     summary = dict(params=asdict(p), scale=1000 / mm_per_m, mm_per_m=mm_per_m, min_feature_m=min_feature, model_mm=size_mm.tolist(), tiles_x=nx, tiles_y=ny,
-                   tile_mm=[size_mm[0] / nx, size_mm[1] / ny], buildings=modes, balconies=sum(r.get("balconies", 0) for r in report),
-                   roof_features=sum(r.get("roof_features", 0) for r in report), dropped_for_scale=sum(r.get("dropped_for_scale", 0) for r in report),
-                   trunks=len(trunks), aqueduct=aqueduct_report, ways=way_stats, trunk_diameter_mm=max(2.0, 5 * p.nozzle), relief=relief_stats, height_field_step_m=step * CELL,
+                   tile_mm=tile_mm, buildings=modes, balconies=sum(r.get("balconies", 0) for r in report), towers=sum(r.get("towers", 0) for r in report),
+                   trunks=len(trunks), structures=built_report, supports_mm=supports, ways=way_stats, trunk_diameter_mm=max(2.0, 5 * p.nozzle), relief=relief_stats, height_field_step_m=step * CELL,
                    terrain_relief_m=float(terrain.max() - terrain.min()))
     polygons = None if ring is None else [np.array(g.exterior.coords).tolist() for g in getattr(area, "geoms", [area])]
     (folder / "plan.tmp").write_text(json.dumps(dict(summary=summary, extent=[x0, y0, x1, y1], outline=polygons, base_bottom=base_bottom, tiles=tiles, solids=solids,
-                                                      trunks=trunks, report=report, aqueduct=aqueduct_solids, ways=ways)))
+                                                      trunks=trunks, report=report, structures=built, ways=ways,
+                                                      water=rings(g for g in shapely.get_parts(water) if g.area > 0))))
     (folder / "plan.tmp").replace(folder / "plan.json")
     (folder / "buildings_report.json").write_text(json.dumps(report, indent=1))
     log(json.dumps({k: v for k, v in summary.items() if k != "params"}, indent=1))
     for r in report:
-        if r["mode"] != "hybrid":
-            log(f"  {r['id']:>18} {r['mode']:8s} {r.get('reason', '')}")
+        if "reason" in r:
+            log(f"  {r['id']:>18} {r['mode']:8s} {r['reason']}")
     return folder
