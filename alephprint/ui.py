@@ -55,7 +55,7 @@ class Studio:
         self.log, self.running, self.error, self.last = [], False, None, None
         self.cancel = self.cancelled = False
         self.stage, self.fraction, self.started, self.ended, self.expected = "", None, 0.0, 0.0, 0.0
-        self.process = None
+        self.process, self.params = None, Params()
         self.lock = threading.Lock()
         if capture:
             self.open(capture)
@@ -107,7 +107,7 @@ class Studio:
                 raise ValueError("un modello è già in costruzione")
             params = Params(**{f.name: f.type(body[f.name]) for f in fields(Params) if f.name in body})
             self.expected = sum(phases(self.capture, self.capture / "print").values())
-            self.running, self.error, self.log, self.last = True, None, [], None
+            self.running, self.error, self.log, self.last, self.params = True, None, [], None, params
             self.cancel = self.cancelled = False
             self.process = None
             self.stage, self.fraction, self.started = "Avvio", None, time.time()
@@ -151,7 +151,7 @@ class Studio:
                 self.process.terminate()
 
     def state(self):
-        return dict(capture=str(self.capture) if self.capture else None, defaults=asdict(Params()), running=self.running, error=self.error,
+        return dict(capture=str(self.capture) if self.capture else None, defaults=asdict(Params()), params=asdict(self.params), running=self.running, error=self.error,
                     last=self.last, log=self.log[-200:], runs=self.runs(), stage=self.stage, fraction=self.fraction,
                     seconds=int((time.time() if self.running else self.ended) - self.started), expected=self.expected, cancelling=self.running and self.cancel, cancelled=self.cancelled)
 
