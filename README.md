@@ -9,6 +9,7 @@ It works as a plugin of Aleph or on its own. Everything runs on your computer, w
 Use the [Aleph fork with plugin support](https://github.com/colarelli/Aleph). Install alephprint in the same environment:
 
 ```sh
+git clone https://github.com/hi-Storia/aleph-print.git
 python -m pip install ./aleph-print
 ```
 

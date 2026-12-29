@@ -2,8 +2,12 @@
 __pycache__/
 *.egg-info/
 
-# PyInstaller (rebuilt with the command in CLAUDE.md)
+# PyInstaller
 build/
 dist/
 *.spec
 build.log
+
+# Local working notes
+/AGENTS.md
+/CLAUDE.md
