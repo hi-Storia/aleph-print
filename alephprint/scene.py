@@ -12,12 +12,21 @@ import shapely
 from PIL import Image
 from scipy import ndimage
 
-from . import structures, water
+from . import RULES, structures, water
 from .capture import primitives, read_glb
+from .terrain import planes
 
 CELL = 0.5
-RULES = "4"  # to change whenever a cache would come out different: those made by other rules are made again
 TALLEST = 60.0  # metres above the ground that no tree of a town reaches: what is green there is the glass of a skyscraper
+PLANE = 3.5     # metres across which the leaves over a roof never make a plane: what is green there is paint, or grass
+AROUND = 8.0    # side in metres of the square in which the walls around a place are looked at
+FACING = 4.5    # the same where one looks at which way it faces
+SQUARE = 0.4    # share of what is steep there that runs along two directions at right angles: 0.55 to 0.8 among buildings, 0.05 to 0.2 among crowns
+
+# What tells buildings from crowns, learned from those that OSM has in 25 captures: how light a place is, how green its tint, how square the
+# walls around it and how much it faces one way, each times its weight; more than LEAST is built.
+BUILT = 2.9, -19.8, 3.5, 3.8
+LEAST = 3.3
 
 
 def weld(glb, out, report):
@@ -37,10 +46,11 @@ def weld(glb, out, report):
 
 
 def rasters(glb, out, log, report):
-    """Rasters on a 0.5 m grid (local east/north): surface height, greenness.
+    """Rasters on a 0.5 m grid (local east/north): surface height, greenness, light and tint, where the mesh shows something.
 
-    Greenness comes from the textures (only used to tell vegetation from built relief, never for output). The green of old copper does
-    not count: on average over a few metres it is lighter than any leaf, and leans to blue where leaves lean to yellow.
+    The colours come from the textures (only used to tell vegetation from what is built, never for output). Greenness is the share of what is
+    green; the green of old copper does not count: on average over a few metres it is lighter than any leaf, and leans to blue where leaves
+    lean to yellow. Light and tint (how much green there is more than red and blue) are the means of everything, as brown and dark crowns are.
     """
     gltf, blob = read_glb(glb)
     bounds = np.array([[a["min"], a["max"]] for a in gltf["accessors"] if a["type"] == "VEC3"])
@@ -49,6 +59,7 @@ def rasters(glb, out, log, report):
     shape = np.ceil((hi - lo) / CELL).astype(int) + 1
     dsm = np.full(shape, -np.inf)
     green_sum, blue_sum, light_sum, weight = np.zeros((4, *shape))
+    colour = np.zeros((4, *shape))  # red, green, blue, and the area of what they are the sums of
     bary = np.array([[1 / 3, 1 / 3, 1 / 3], [.6, .2, .2], [.2, .6, .2], [.2, .2, .6]])
     rng = np.random.default_rng(0)
 
@@ -80,19 +91,25 @@ def rasters(glb, out, log, report):
             total = col.sum(1) + 1
             ij = ((p[:, :2] - lo) / CELL).astype(int)
             np.add.at(weight, (ij[:, 0], ij[:, 1]), area)
+            for sums, share in zip(colour, (*col.T, 1)):
+                np.add.at(sums, (ij[:, 0], ij[:, 1]), area * (normal[:, 2] > -1.98 * area) * share)
             at = np.flatnonzero((2 * col[:, 1] - col[:, 0] - col[:, 2]) / total > .04)
             for sums, share in ((green_sum, 1), (blue_sum, (col[at, 2] - col[at, 0]) / total[at]), (light_sum, total[at] / 3)):
                 np.add.at(sums, (ij[at, 0], ij[at, 1]), area[at] * share)
 
     valid = np.isfinite(dsm)
+    shown = ~ndimage.binary_opening(~valid, np.ones((5, 5)))  # the edge of the mesh is ragged, by many metres among trees
     # Fill pinholes with the nearest valid cell.
     nearest = ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
     dsm = dsm[tuple(nearest)]
     green = ndimage.uniform_filter(np.where(weight > 0, green_sum / np.maximum(weight, 1e-9), 0), size=5)
     around, blue, light = (ndimage.uniform_filter(sums, size=9) for sums in (green_sum, blue_sum, light_sum))
     green[(blue > -.02 * around) & (light > 110 * around)] = 0  # copper
+    red, leaf, blue, seen = ndimage.uniform_filter(colour, (0, 5, 5))
+    total = (red + leaf + blue) / np.maximum(seen, 1e-3) + 1
+    light, tint = np.log(total / 3).astype(np.float32), ((2 * leaf - red - blue) / np.maximum(seen, 1e-3) / total).astype(np.float32)
     (out / "extras.json").write_text(json.dumps(gltf["asset"]["extras"]))
-    np.savez_compressed(out / "rasters.tmp.npz", dsm=dsm, green=green, lo=lo, cell=CELL)
+    np.savez_compressed(out / "rasters.tmp.npz", dsm=dsm, green=green, light=light, tint=tint, shown=shown, lo=lo, cell=CELL)
     (out / "rasters.tmp.npz").replace(out / "rasters.npz")
     log("grid", shape)
 
@@ -120,7 +137,7 @@ class Grid:
 
     def __init__(self, out):
         with np.load(out / "rasters.npz") as saved:
-            self.heights, self.green, self.lo, self.cell = saved["dsm"], saved["green"], saved["lo"], float(saved["cell"])
+            self.heights, self.green, self.shown, self.lo, self.cell = saved["dsm"], saved["green"], saved["shown"], saved["lo"], float(saved["cell"])
 
     def cells(self, xy):
         """Indices of the cells that hold the points; beyond the edge of the grid, of the nearest ones."""
@@ -147,24 +164,58 @@ class Grid:
 
 
 class Scene(Grid):
-    """The same with the bare terrain, the water (its cells and its outline) and the mesh."""
+    """The same with the bare terrain, how much of it is something low that stands there, the water (its cells and its outline), the leaves on
+    the roofs, the mesh, what is regular as only buildings are, whatever its colour: made of planes, or with walls at right angles; and how much
+    each place looks built."""
 
     def __init__(self, out):
         super().__init__(out)
         with np.load(out / "terrain.npz") as saved:
-            self.terrain, self.water, self.shore = saved["terrain"], saved["water"], shapely.from_wkb(saved["shore"].tobytes())
+            self.terrain, self.raised, self.water, self.shore = saved["terrain"], saved["raised"], saved["water"], shapely.from_wkb(saved["shore"].tobytes())
         self.green = np.where(self.heights - self.terrain > TALLEST, 0, self.green)
+        even = planes(self.heights, self.cell)
+        flat = ndimage.binary_opening(even, np.ones((round(PLANE / self.cell),) * 2))
+        self.leaves = np.where(flat, 0, self.green)
         self.top = water.smooth_spikes(self.heights, 3)
         with np.load(out / "scene.npz") as mesh:
             triangles = mesh["P"][mesh["T"]]
         centres = triangles.mean(1)
         order = np.argsort(centres[:, 0], kind="stable")  # from west to east, to find those around a place quickly
         self.triangles, self.centres = triangles[order], centres[order]
+        square, one_way = self.shapes()
+        self.regular = even | (square > SQUARE)
+        with np.load(out / "rasters.npz") as saved:
+            light, tint = saved["light"] - np.median(saved["light"][self.shown]), saved["tint"]  # some captures are darker
+        self.built = np.stack((light, np.where(flat, np.minimum(tint, 0), tint), square, one_way), -1) @ BUILT - LEAST
+
+    def shapes(self):
+        """How much of the steep mesh around each cell is walls that run along two directions at right angles, and how much all the mesh
+        there faces one way, from 0 to 1."""
+        a, b, c = self.triangles.transpose(1, 0, 2)
+        normal = np.cross(b - a, c - a) / 2
+        size, (i, j) = np.linalg.norm(normal, axis=1), self.cells(self.centres[:, :2])
+        at = i * self.heights.shape[1] + j
+
+        def around(which, side, *areas):
+            """The sums of some areas in the square around each cell."""
+            side = round(side / self.cell) | 1
+            return (ndimage.uniform_filter(np.bincount(at[which], one[which], self.heights.size).reshape(self.heights.shape), side) * side ** 2 for one in areas)
+        steep = (np.abs(normal[:, 2]) < .5 * size) & (self.centres[:, 2] > self.terrain[i, j] + 2)
+        walls = size * (np.abs(normal[:, 2]) < .3 * size) * np.exp(4j * np.arctan2(normal[:, 1], normal[:, 0]))  # the same for all four sides
+        whole, east, north = around(steep, AROUND, size, walls.real, walls.imag)
+        square = np.where(whole > 10, np.hypot(east, north) / np.maximum(whole, 1), 0)
+        whole, east, north, up = around(normal[:, 2] > -.99 * size, FACING, size, *normal.T)
+        return square, np.sqrt(east ** 2 + north ** 2 + up ** 2) / np.maximum(whole, 1e-3)
+
+    def looks_built(self, polygon):
+        """Above 0 if what the mesh shows in a polygon is built, below if it is a crown."""
+        window, inside = self.window(polygon)
+        return self.built[window][inside].mean() if inside.any() else 0.
 
     def sample(self, xy):
-        """Height, bare terrain and greenness at the points."""
+        """Height, bare terrain and leaves at the points."""
         at = self.cells(xy)
-        return self.top[at], self.terrain[at], self.green[at]
+        return self.top[at], self.terrain[at], self.leaves[at]
 
     def mesh(self, polygon):
         """Triangles of the mesh in the bounds of a polygon, as corners (n x 3 x 3)."""

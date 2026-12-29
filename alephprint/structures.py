@@ -59,8 +59,8 @@ def survey(capture, out, grid, terrain, log, progress):
             seen = elevation.read(one["xy"], one["high"], one["low"], one["z"], beside, ground, mesh)
             if seen is None or not seen[0].any():
                 continue
-            solid, base, foot = seen
-            if one["z"] is None and not one["mapped"] and not aqueduct.stands(solid, base, ground):
+            solid, base, foot, both = seen
+            if one["z"] is None and not one["mapped"] and not aqueduct.stands(solid, both, base, foot):
                 continue
             solid[:, one["ramp"]] = True
             if one["z"] is not None:

@@ -1,7 +1,7 @@
 """Domes, spires and towers: bodies that rise around a vertical axis, which the planes of a roof cannot follow.
 
-  1. tops      the points from which the mesh falls to all sides, the highest ones of the places where the planes are wrong, and that of
-               an outline that is round itself
+  1. tops      the points from which the mesh falls to all sides, the highest ones around in the places where the planes are wrong, and
+               that of an outline that is round itself
   2. sections  from a top down, the mesh is cut at every half metre. A point is inside where the surfaces above it that face up are
                more than those that face down: so a section is the true one under what overhangs too
   3. figures   a section becomes the circle, square, hexagon or octagon, maybe stretched, that covers it best
@@ -35,13 +35,16 @@ WIDER = 3.0      # times the area where the planes are wrong: a section wider th
 LEAST = 0.1      # metres of error that a square body removes on average from where it stands. A round one may add as many: planes
                  # as near as it is to the mesh still make facets of it, with steps around
 WORSE = 0.5      # share of the error of the planes that a body with a square part may leave
-AROUND = 3.0     # metres around a top, from which it falls
+AROUND = 3.0     # metres around a top, from which it falls, or where nothing is higher
 WIDE = 9.0       # the same for a wide dome, which is almost flat at the top
 FALLS = 0.8      # how much it does to all sides: 1 for a cone, 0.64 for a ridge
 ROUND = 0.94     # share of the area of a circle as long as it is, from which an outline is round: an octagon has 0.948
 COMPACT = 0.72   # and from which, if it is taller than wide, it is that of a tower: a rectangle as long as STRETCH has 0.727
 ASIDE = 5.0      # metres that a point of OSM may be off the tower that it stands for
 MOST = 3         # figures that a tower has from its foot to its top: what changes more often is a block with balconies
+PERFECT = 0.012  # misfit up to which a body is no crown, though partly green as slate and old copper are, if it covers
+BROAD = 40.0     # so many square metres: leaves never draw such figures. On less they may, and there it is no crown if it is green by less
+LEAFY = 0.4      # than this share, and twice as tall as the least body
 CORNERS = 32     # of a circle
 GRID = 1e-3      # metres: the outlines are rounded to this
 STRIP = 2.0      # metres: narrower than this, what is left beside a body has no roof of its own
@@ -74,6 +77,60 @@ def inside(triangles, n, levels):
     under = np.clip(np.ceil((levels[0] - height) / STEP).astype(int), 0, len(levels))  # the first level under the surface
     count = np.bincount((i * n + j) * (len(levels) + 1) + under, turn[hit], n * n * (len(levels) + 1)).reshape(n, n, -1)
     return count.cumsum(-1)[..., :-1] > .5
+
+
+def hangs(scene, window, base, part, air):
+    """Which cells of a window hang over a base, a height for each of them: what the mesh shows fills no more than a third of the height over it,
+    or of the upper part of that, and leaves some metres of air there. So do cables, the arm of a crane, a lamp, an eave.
+
+    Where the mesh is open, as at the edge of a capture, nothing is filled and nothing hangs.
+    """
+    top, corner = scene.heights[window], scene.lo + (np.array([side.start for side in window]) - 1) * scene.cell
+    low, n = top - part * (top - base), max(top.shape) + 2
+    if top.max() - low.min() < air:
+        return np.zeros(top.shape, bool)
+    levels = np.arange(top.max() - STEP / 2, low.min(), -STEP)
+    triangles = (scene.mesh(shapely.box(*corner, *(corner + n * scene.cell)).buffer(3)) - [*corner, 0]) / [scene.cell, scene.cell, 1]
+    solid = ndimage.uniform_filter(inside(triangles, n, levels).astype(float), (3, 3, 1))[1:1 + top.shape[0], 1:1 + top.shape[1]] > .3  # a third of the cells around
+    high = (levels < top[..., None]) & (levels > low[..., None])
+    filled, height = (solid & high).sum(-1), high.sum(-1)
+    return (height - filled >= air / STEP) & (0 < filled) & (filled <= height / 3)
+
+
+def hanging(scene, cells, base, air):
+    """The same for some cells of the whole scene, square by square: a net of cables can be as wide as the town."""
+    found = np.zeros(cells.shape, bool)
+    for i in range(0, len(cells), 100):
+        for j in range(0, len(cells.T), 100):
+            for a, b in ndimage.find_objects(cells[i:i + 100, j:j + 100].astype(int)):
+                window = slice(i + a.start, i + a.stop), slice(j + b.start, j + b.stop)
+                found[window] = cells[window] & hangs(scene, window, base[window], 1, air)
+    return found
+
+
+def let_down(scene, wide, outlines):
+    """Take from the heights of a scene what is narrow and hangs over all that is around it, be it cables or the arm of a crane: in print it would be a wall.
+
+    Not a building of OSM (outlines) that hangs by itself: that is a gangway, or a canopy.
+    """
+    heights, side = scene.heights, int(wide / scene.cell)
+    ring = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]])  # a hole of one cell is a pinhole of the mesh: it does not make a roof narrow
+    around = ndimage.grey_opening(np.maximum(heights, ndimage.minimum_filter(heights, footprint=ring)), size=side)
+    rest = heights - around <= 4  # and what goes on at the same height as something wide, as the rim of a roof does: it belongs to it
+    beside = [(axis, step, np.abs(heights - np.roll(heights, step, axis)) < 1) for axis in (0, 1) for step in (1, -1)]
+    for _ in range(side):
+        for axis, step, level in beside:
+            rest |= np.roll(rest, step, axis) & level
+    label = ndimage.label(~rest & (scene.green <= .5), np.ones((3, 3)))[0]
+    narrow = (label > 0) & (np.bincount(label.ravel())[label] * scene.cell ** 2 >= 20)
+    most, part = (ndimage.uniform_filter(cells.astype(float), round(2.5 / scene.cell)) for cells in (hanging(scene, narrow, around, 3.5), narrow))
+    most = narrow & (most > part / 2)
+    for outline in outlines:
+        window, inside = scene.window(outline)
+        if np.count_nonzero(most[window] & inside) > .3 * np.count_nonzero(inside):
+            most[window] &= ~inside
+    for each in (scene.heights, scene.top):
+        each[most] = around[most]
 
 
 def sections(scene, x, y, low):
@@ -136,7 +193,7 @@ def hull(xy, cell):
 
 
 def body(found, turns, amiss, wide, min_feature):
-    """The sections that have a figure around one axis, from the top down: (height, centre, area, fit); None if there are too few.
+    """The sections that have a figure around one axis, from the top down: (height, centre, area, fit, misfit); None if there are too few.
 
     amiss(xy) -> whether the planes are wrong at the points: a section where they mostly are not is of what the body stands on.
     wide: whether the top looks like that of a wide dome, with sections that are uneven at first.
@@ -186,7 +243,7 @@ def body(found, turns, amiss, wide, min_feature):
         return None
     top, middle, foot, fits = group[0]  # an uneven section over the first one has the same figure, as large as it is
     over = [(z, (area / foot) ** .5) for z, centre, area in seen if z > top and area < foot and np.hypot(*(centre - middle)) < foot ** .5 / 8]
-    return [(z, middle, foot * part ** 2, fits * np.array([1, part, part])[:, None]) for z, part in over] + group
+    return [(z, middle, foot * part ** 2, fits * np.array([1, part, part])[:, None], 1.) for z, part in over] + [(*s, s[3][:, 0].min()) for s in group]
 
 
 def simplified(rows, tolerance):
@@ -337,13 +394,13 @@ def find(whole, roof, scene, ground, axes, min_feature):
     roof(xy) -> height at the points, ground where there is no roof. axes: directions of the walls.
     """
     window, _ = scene.window(whole.buffer(2))
-    xy, mesh, green, cell = scene.xy(window), scene.heights[window], scene.green[window], scene.cell ** 2
+    xy, mesh, green, cell = scene.xy(window), scene.heights[window], scene.leaves[window], scene.cell ** 2
     within = shapely.contains_xy(whole, xy[..., 0], xy[..., 1])
     built = within & (mesh > ground + 2 * HIGHER)  # not the courtyards, nor what the mesh leaves out along the walls
     turns = np.concatenate((axes, TURNS))
     model, held, risen, found, known = roof(xy), np.zeros(mesh.shape, bool), np.zeros(mesh.shape, bool), [], {}
     roofed, compact = model[within & (model > ground)], 4 * np.pi * whole.area / whole.length ** 2
-    level = np.median(roofed)
+    level = np.median(roofed) if len(roofed) else ground
     # What is taller than wide, chimneys apart, is a tower: its walls too may be what the planes do not show.
     tower = compact > COMPACT and len(roofed) > 0 and np.percentile(roofed, 98) - ground > whole.area ** .5
     wrong = np.pad(within & (tower | (np.abs(mesh - model) > OFF)), 1)  # as in the original roof, and nowhere beyond the window
@@ -356,21 +413,21 @@ def find(whole, roof, scene, ground, axes, min_feature):
         return np.unravel_index(np.where(region & within, mesh, -np.inf).argmax(), mesh.shape)
 
     def under(top, wide):
-        """The body under a cell: (stages, their height on the window). If its axis rises higher, as a dome between the pinnacles of a
-        terrace does, it is the one under that."""
+        """The body under a cell: (stages, their height on the window, the misfit at every level, how green its top is). If its axis
+        rises higher, as a dome between the pinnacles of a terrace does, it is the one under that."""
         if top not in known:
             known[top] = None
-            group = body(sections(scene, *xy[top], ground + 1), turns, amiss, wide, min_feature) if green[top] <= .3 else None
+            group = body(sections(scene, *xy[top], ground + 1), turns, amiss, wide, min_feature)
             if group:
                 middle = np.hypot(*np.moveaxis(xy - group[0][1], -1, 0)) < max(group[0][2] ** .5 / 4, scene.cell)
                 peak = np.unravel_index(np.where(middle, mesh, -np.inf).argmax(), mesh.shape)
                 known[top] = under(peak, wide) if middle.any() and mesh[peak] > group[0][0] + 2 * STEP else None
                 if not known[top]:
                     stages = shaped(group, turns, len(axes), min_feature)
-                    known[top] = stages, height(stages, xy)
+                    known[top] = stages, height(stages, xy), np.array([(s[0], s[4]) for s in group]), green[top]
         return known[top]
 
-    def best(stages, tall):
+    def best(stages, tall, misfits, crest):
         """How far down a body explains most: what is above that height, its figure there, the roof with it, the cells of the figure
         and of the body, and the error removed; None if it explains too little."""
         if not np.isfinite(tall).any():
@@ -383,22 +440,29 @@ def find(whole, roof, scene, ground, axes, min_feature):
             on, foot = tall >= z, far <= 0
             new = np.where(on, np.where(foot & free, tall, np.maximum(m, tall)), m)
             air = np.maximum(air, np.clip(np.minimum(far, m - z), 0, HIGHER) * (on & plain))  # under what overhangs, where the roof fills it
-            gain = old - error(mesh[near], new) + air
+            removed = ((old - error(mesh[near], new)) * inner).sum() * cell
             if stages[n]["corners"] != 4:
                 circle = max(circle, (foot & free & inner).sum() * cell)
-            gain, least = (gain * inner).sum() * cell + LEAST * circle, 0
+            filled = (air * inner).sum() * cell
+            gain, least = removed + filled + LEAST * circle, 0
             if 4 in [stage["corners"] for stage in stages[n:]]:
-                least = max((1 - WORSE) * (old * (on & inner)).sum() * cell, 0 if circle else LEAST * foot.sum() * cell, min_feature ** 2)
+                least = max((1 - WORSE) * ((old * (on & inner)).sum() * cell + filled), 0 if circle else LEAST * foot.sum() * cell, min_feature ** 2)
             if gain > least:
-                cuts.append((gain, n, z, new, foot, on))
+                cuts.append((gain, n, z, new, foot, on, removed))
         if not cuts:
             return None
-        gain, n, z, new, foot, on = [cut for cut in cuts if cut[0] > .95 * max(cut[0] for cut in cuts)][-1]
+        gain, n, z, new, foot, on, removed = [cut for cut in cuts if cut[0] > .95 * max(cut[0] for cut in cuts)][-1]
         stages = [dict(stage, rows=stage["rows"][stage["rows"][:, 0] >= z]) for stage in stages[n:]]
         shape = shapely.set_precision(shapely.Polygon(ring(stages[0], *stages[0]["rows"][0, 1:])), GRID)
         if z < (ground + level) / 2 and (on & inner & (m > ground)).sum() <= on.sum() / 2:  # it stands on the ground of a courtyard
             return None
-        if len(stages) > MOST or green[near][on].mean() >= .15 or shape.intersection(whole).area < shape.area / 2 or any(same(stages, other) for other, _ in found):
+        leaves, misfit = green[near][on].mean(), np.median(misfits[misfits[:, 0] >= z, 1])
+        slight = shape.area < BROAD and (leaves >= LEAFY or stages[-1]["rows"][-1, 0] - z < 2 * HIGHER)
+        if (crest > .3 or leaves >= .15) and (misfit > PERFECT or slight):  # a crown
+            return None
+        if misfit > MISFIT / 3 and removed <= 0:  # what only looks like a figure must at least be nearer to the mesh, whatever hangs over
+            return None
+        if len(stages) > MOST or shape.intersection(whole).area < shape.area / 2 or any(same(stages, other) for other, _ in found):
             return None
         return gain, stages, shape, near, new, foot, on
 
@@ -406,13 +470,19 @@ def find(whole, roof, scene, ground, axes, min_feature):
                for around in (WIDE, AROUND) for top in peaks(mesh, scene.cell, around) if built[tuple(top)]]
     if (compact > ROUND or tower) and within.any():
         summits.append((highest(within), compact > ROUND))
+    side = 2 * round(AROUND / scene.cell) + 1
     while True:
         off = np.where(built, np.abs(mesh - model), 0)
         label, count = ndimage.label(off > HIGHER)
         volume = ndimage.sum_labels(off, label, np.arange(1, count + 1)) * cell
-        worst = [highest(ndimage.binary_dilation(label == k)) for k in np.flatnonzero(volume >= (2 * min_feature) ** 3) + 1]
-        bodies = {id(some): some for some in (under(*top) for top in summits + [(top, False) for top in worst]) if some}  # tops may share one
-        taken = max(filter(None, (best(*some) for some in bodies.values())), key=lambda one: one[0], default=None)
+        high = [np.where(ndimage.binary_dilation(label == k) & within, mesh, -np.inf) for k in np.flatnonzero(volume >= (2 * min_feature) ** 3) + 1]
+        bodies = [*filter(None, (under(*top) for top in summits + [(np.unravel_index(one.argmax(), one.shape), False) for one in high]))]
+        for one in high:
+            for top in map(tuple, np.argwhere(np.isfinite(one) & (one == ndimage.maximum_filter(one, side)))):
+                if all(mesh[top] > some[1][top] + HIGHER for some in bodies) and under(top, False):  # a pinnacle beside a dome, not a part of it
+                    bodies.append(under(top, False))
+        bodies = {id(some): some for some in bodies}.values()  # tops may share one
+        taken = max(filter(None, (best(*some) for some in bodies)), key=lambda one: one[0], default=None)
         if not taken:
             return found
         _, stages, shape, near, new, foot, on = taken
@@ -427,7 +497,7 @@ def lone(places, outlines, scene, min_feature):
     for name, tags, at in places:
         if tags.get("man_made") in TALL and not shapely.intersects_xy(outlines, *at).any():
             window, near = scene.window(shapely.Point(at).buffer(ASIDE))
-            near &= scene.green[window] <= .3
+            near &= scene.leaves[window] <= .3
             if near.any():
                 top = np.where(near, scene.heights[window], -np.inf).argmax()
                 x, y = scene.xy(window).reshape(-1, 2)[top]

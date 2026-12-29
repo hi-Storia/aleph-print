@@ -45,7 +45,7 @@ class Options:
 
     def __post_init__(self):
         labels = {item.name: item.metadata["label"] for item in fields(self)}
-        for name in ("width_mm", "nozzle", "base_mm", *(f"{kind}_width" for kind in self.widths)):
+        for name in ("width_mm", "nozzle", "base_mm", *(name for name in labels if name.endswith("_width"))):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{labels[name]}: use a number greater than 0")
         for name in ("margin_mm", "trunk_flare_mm", "roads_mm", "paths_mm", "sidewalks_mm"):
@@ -66,8 +66,9 @@ class Options:
 
     @property
     def widths(self):
-        """Width in metres of each type of way, by its highway class in OSM."""
-        return {item.name.removesuffix("_width"): getattr(self, item.name) for item in fields(self) if item.name.endswith("_width")}
+        """Width in metres of each type of way, by its highway class in OSM. The ramps of a road (motorway_link) carry one way of its traffic."""
+        found = {item.name.removesuffix("_width"): getattr(self, item.name) for item in fields(self) if item.name.endswith("_width")}
+        return found | {f"{kind}_link": found[kind] / 2 for kind in ("motorway", "trunk", "primary", "secondary", "tertiary")}
 
 
 @dataclass

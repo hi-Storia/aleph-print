@@ -32,8 +32,8 @@ DOWN = np.linspace(0, 2.5, 160) ** 2  # depths below the crown of an opening, in
 
 
 def read(xy, high, low, deck, beside, ground, mesh):
-    """Which cells of a structure are solid (height x distance), the height of the lowest ones, and the ground that the mesh shows at its
-    foot; None if nothing stands there.
+    """Which cells of a structure are solid (height x distance), the height of the lowest ones, the ground that the mesh shows at its foot,
+    and where both its sides show a wall; None if nothing stands there.
 
     xy: the places of a line, CELL apart; high, low: its left and right side, in metres to the left of the line; deck: its height, None
     where the mesh is to show it; beside: the height of the surface on its left and on its right; ground: that of the terrain.
@@ -110,7 +110,7 @@ def read(xy, high, low, deck, beside, ground, mesh):
         for first, last in runs(~solid.any(axis=0)):
             if first and last < n and last - first < AROUND and (nothing & looked & wall)[:, first:last].sum() < .3 * (looked & wall)[:, first:last].sum():
                 solid[:, first:last] = wall[:, first:last]
-    return solid, base, np.maximum(floor, ground)
+    return solid, base, np.maximum(floor, ground), sides[0]["wall"] & sides[1]["wall"]
 
 
 def around(counts):

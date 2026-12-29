@@ -1,8 +1,8 @@
 """The buildings, as prisms under flat or sloping planes.
 
 Those of OSM keep its outlines, moved all together onto the mesh, and get the roof (roof.py), the depth of the courtyards and the
-balconies (facade.py) that the mesh shows. The structures that OSM does not have are taken from the raw relief, where they prove
-to be buildings.
+balconies (facade.py) that the mesh shows. The structures that OSM does not have are sought where something rises from the ground,
+and are told from trees.
 """
 from copy import copy
 from functools import cache, partial
@@ -14,10 +14,13 @@ from scipy import ndimage
 
 from . import towers
 from .facade import balconies
-from .roof import directions, roof, sides, spread
+from .outline import directions, headings
+from .roof import roof, sides, spread
 from .terrain import LOWEST, standing
 
 MARGIN = 1.5  # metres around an outline where the mesh still shows the walls of the building
+EVEN = 30     # m2 on a plane that say as much as roofs all around: few crowns are so even
+BLOCK = 1e4   # m2: what OSM does not have is divided if it is larger, because time and memory grow with the square of its area
 
 
 def onto_mesh(outlines, scene):
@@ -54,12 +57,13 @@ def prism(polygon, plane, bottom):
     return dict(rings=[np.array(ring.coords)[:-1].tolist() for ring in (polygon.exterior, *polygon.interiors)], plane=plane, bottom=bottom)
 
 
-def height_at(parts, xy, elsewhere):
-    """Height of a roof at the points, and the value given where it has no part."""
+def height_at(parts, xy, elsewhere, level=False):
+    """Height of a roof at the points, and the value given where it has no part. level: as if the slopes that are not certain were level."""
     z = np.full(xy.shape[:-1], elsewhere, float)
     for part in parts:
         inside = shapely.contains_xy(part["polygon"], xy[..., 0], xy[..., 1])
-        z[inside] = part["plane"][0] + xy[inside] @ part["plane"][1:]
+        at = np.array(part["polygon"].centroid.coords[0]) if level and not part.get("sure", True) else xy[inside]
+        z[inside] = part["plane"][0] + at @ part["plane"][1:]
     return z
 
 
@@ -69,9 +73,11 @@ def fit_of(parts):
 
 
 def flat(shape, scene, ground):
-    """Level parts at the median height of the mesh, for what has no planes."""
-    height = standing(scene, shape, scene.terrain)
-    return [dict(polygon=polygon, plane=[ground + height, 0, 0], fit=0) for polygon in shapely.get_parts(shape)]
+    """Level parts at the median height of the mesh, away from the walls, for what has no planes."""
+    window, inside = scene.window(shape)
+    inner = ndimage.binary_erosion(inside, iterations=2)
+    height = np.median(scene.heights[window][inner if inner.sum() >= 8 else inside]) if inside.any() else ground
+    return [dict(polygon=polygon, plane=[max(float(height), ground), 0, 0], fit=0) for polygon in shapely.get_parts(shape)]
 
 
 def without(scene, bodies):
@@ -92,14 +98,19 @@ def without(scene, bodies):
 
 
 def risen(parts, planes, whole, scene, ground, axes, min_feature):
-    """The parts of a roof again, with the domes, spires and towers that rise from it, and these bodies."""
-    found = towers.find(whole, lambda xy: height_at(parts, xy, ground), scene, ground, axes, min_feature)
+    """The parts of a roof again, with the domes, spires and towers that rise from it, and these bodies. A small slope may be a side of one."""
+    found = towers.find(whole, lambda xy: height_at(parts, xy, ground, True), scene, ground, axes, min_feature)
     if found:
         feet, rest = towers.apart(whole, found)
         parts, bare = feet, without(scene, found)
         if rest.area:
             parts = (planes(bare, rest) or flat(rest, bare, ground)) + feet
     return parts, found
+
+
+def foot(scene, window, mask):
+    """Where a solid over some cells starts: a metre under the ground, that can still go down by what is raised there (plan.py)."""
+    return float((scene.terrain[window] - scene.raised[window])[mask].min()) - 1
 
 
 def planned(name, kind, parts, bottom, bodies, boxes=()):
@@ -140,11 +151,12 @@ def mapped(outlines, scene, area, min_feature, progress, decks={}):
             return entry | dict(reason="smaller than the printable feature"), None, []
         block = flat(inside, scene, ground)
         window, mask = scene.window(whole)
-        bottom = float(scene.terrain[window][mask].min()) - 1
-        axes, parts, bodies = directions(*sides(outline)), [], []
+        bottom = foot(scene, window, mask)
+        faces, parts, bodies = sides(outline), [], []
+        axes = directions(*faces[:2])
 
         def planes(scene, rest=None):
-            return roof(whole, whole.difference(outline), scene.sample, axes, filled.boundary, min_feature, rest)
+            return roof(whole, whole.difference(outline), scene.sample, faces, filled.boundary, min_feature, rest)
         try:
             parts = planes(scene)
             level = decks[name][0](outline)[1].min() if name in decks else ground
@@ -197,58 +209,119 @@ def on_deck(parts, deck, hidden):
     return out
 
 
-def unmapped(relief, outlines, scene, area, min_feature, progress):
-    """The same for the structures that OSM does not have, from the cells of raw relief.
+def blocks(region, scene):
+    """The region cut in two, and so on until no part is larger than BLOCK, along the lowest path across the middle of its longer side:
+    an alley, where there is one."""
+    if region.area <= BLOCK:
+        return [region]
+    window, inside = scene.window(region)
+    cost = np.where(inside, np.maximum(scene.top[window] - scene.terrain[window], 0) ** 2, 0)
+    turned = cost.shape[0] > cost.shape[1]
+    cost = cost.T if turned else cost
+    first = cost.shape[1] // 3
+    cost = cost[:, first:-first].copy()
+    for before, row in zip(cost, cost[1:]):  # the path goes on by a row, and by at most a cell to either side
+        row += ndimage.minimum_filter1d(before, 3)
+    at = [cost[-1].argmin()]
+    for row in cost[-2::-1]:
+        low = max(at[-1] - 1, 0)
+        at.append(low + row[low:at[-1] + 2].argmin())
+    path = shapely.get_coordinates(shapely.simplify(shapely.LineString(np.stack((np.arange(len(at)), np.add(at[::-1], first)), 1)), 1))
+    before, after = path[0, 0] - 9, path[-1, 0] + 9
+    around = np.vstack(((before, path[0, 1]), path, (after, path[-1, 1]), (after, -9), (before, -9)))
+    side = shapely.Polygon(scene.xy(window)[0, 0] + (around[:, ::-1] if turned else around) * scene.cell)
+    return [block for part in (region.intersection(side), region.difference(side)) for block in blocks(towers.polygons(part), scene)]
 
-    Only what has a roof made of planes, and walls that drop to the ground on most free sides: banks, terraces and heaps are not
-    buildings, and stay raw relief.
-    """
-    solids, report, covered = [], [], np.zeros(relief.shape, bool)
+
+def proved(parts, scene):
+    """Which parts of a roof that OSM does not have are built, and not crowns: how much they look so (Scene.looks_built), the share of their edge
+    along those that surely do, and how even they are, together."""
+    shapes = np.array([part["polygon"] for part in parts])
+    looks = np.array([scene.looks_built(shape) for shape in shapes])
+    beside = shapely.length(shapely.intersection(shapely.boundary(shapes), shapely.union_all(shapes[looks > 0]))) / shapely.length(shapes)
+    even = np.zeros(len(parts))
+    for k, part in enumerate(parts):
+        window, inside = scene.window(part["polygon"])
+        near = np.abs(height_at([part], scene.xy(window), 0) - scene.top[window])[inside] < .25
+        even[k] = max(3 * near.sum() - 2 * len(near), 0) * scene.cell ** 2  # those that are not on the plane count twice
+    return looks + beside + even / EVEN > 0
+
+
+def flush(shape, known, scene):
+    """How much of what is around a shape, from 1.5 to 2.5 m from it, is as high as its edge, or as high over the ground: that is where a street
+    or a field goes on. What is known does not count, nor what the mesh does not show."""
+    window, near = scene.window(shape.buffer(2.5))
+    xy = scene.xy(window)
+    core, around = (shapely.contains_xy(shape.buffer(far), xy[..., 0], xy[..., 1]) for far in (-1, 1.5))
+    if not core.any():
+        core = shapely.contains_xy(shape, xy[..., 0], xy[..., 1])
+    edge = tuple(ndimage.distance_transform_edt(~core, return_distances=False, return_indices=True))
+    top = scene.heights[window]
+    level = np.min([np.abs(one - one[edge]) for one in (top, top - scene.terrain[window])], axis=0) < .4
+    free = scene.shown[window] & ~shapely.contains_xy(known.buffer(.5), xy[..., 0], xy[..., 1])
+    return (level & free)[near & ~around].mean()
+
+
+def unmapped(rises, outlines, scene, area, min_feature, progress, least=1.5, before=0):
+    """The same for the structures that OSM does not have, sought in the cells where something rises that can be built; and the cells where that
+    proves to be trees (Scene.looks_built): a part of a roof, or a body that rises from it. least: how high they are at least. before: how many
+    there are already."""
+    solids, report, covered, leafy = [], [], *np.zeros((2, *rises.shape), bool)
     known = shapely.STRtree(outlines)
 
     def sample(scene, xy):
         height, terrain, green = scene.sample(xy)
-        return np.where(relief[scene.cells(xy)], height, terrain), terrain, green
+        return np.where(rises[scene.cells(xy)], height, terrain), terrain, green
 
-    label, count = ndimage.label(ndimage.binary_dilation(relief, np.ones((3, 3)), iterations=round(2 / scene.cell)))
+    grown = ndimage.binary_dilation(rises, np.ones((3, 3)), iterations=round(2 / scene.cell))
+    label = np.where(grown, spread(ndimage.label(rises, np.ones((3, 3)))[0], rises), 0)  # what is apart is another building
     regions = []
     for k, window in enumerate(ndimage.find_objects(label), 1):
         region = scene.outline(np.argwhere(label[window] == k) + [side.start for side in window]).intersection(area)
-        near = shapely.union_all(known.geometries[known.query(region.buffer(3))])
-        regions += [(piece, near) for piece in shapely.get_parts(region.difference(near)) if piece.area > 20]
-    for done, (region, near) in enumerate(regions):
-        progress("Rebuilding what OSM does not have", done, len(regions))
+        for block in blocks(region, scene):
+            near = shapely.union_all(known.geometries[known.query(block.buffer(3))])
+            regions += [(piece, near, region.difference(block)) for piece in shapely.get_parts(block.difference(near)) if piece.area > 20]
+    for done, (region, near, beside) in enumerate(regions):
+        progress(done, len(regions))
         a, b, c = scene.mesh(region).transpose(1, 0, 2)
         normal = np.cross(b - a, c - a) / 2
         size = np.linalg.norm(normal, axis=1)
-        wall = (np.abs(normal[:, 2]) < .4 * size) & shapely.contains_xy(region, *((a + b + c) / 3).T[:2])
-        if size[wall].sum() < 5:
+        middle = ((a + b + c) / 3)[:, :2]
+        wall = (np.abs(normal[:, 2]) < .4 * size) & shapely.contains_xy(region, *middle.T)
+        faces = np.arctan2(normal[wall, 1], normal[wall, 0]), size[wall] / 3, middle[wall]  # as if the walls were 3 m high
+        if size[wall].sum() < 5:  # the roof of a yard has only those around it
+            faces = sides(near)
+        if not len(faces[0]):
             continue
-        axes = directions(np.arctan2(normal[wall, 1], normal[wall, 0]), size[wall] / 3)  # as if the walls were 3 m high
+        axes = headings(*faces)
 
-        def planes(shape, scene, rest=None):
-            return roof(shape, shapely.Polygon(), partial(sample, scene), axes, near.boundary, min_feature, rest)
-        parts = planes(region, scene)
+        def planes(shape, scene, rest=None, fixed=None):
+            return roof(shape, shapely.Polygon(), partial(sample, scene), faces, near.boundary, min_feature, rest, fixed, least)
+        parts = planes(region, scene, fixed=shapely.union_all([near.boundary, beside.boundary, area.boundary]))
+        built = proved(parts, scene)
+        for part in compress(parts, ~built):
+            window, inside = scene.window(part["polygon"])
+            leafy[window] |= inside
+        parts = [*compress(parts, built)]
         for group in shapely.get_parts(shapely.union_all([part["polygon"] for part in parts])):
-            mine = [part for part in parts if group.contains(part["polygon"].representative_point())]
-            window, _ = scene.window(group.buffer(2))
-            xy = scene.xy(window)
-            height, terrain, green = scene.sample(xy)
-            top = height_at(mine, xy, np.nan)
-            if not np.isfinite(top).any():
-                continue
-            top = spread(top, np.isfinite(top))  # beyond the walls, the height of the nearest part
-            free = group.buffer(2).intersection(area).difference(shapely.union_all([group.buffer(1), near.buffer(MARGIN)]))
-            free = shapely.contains_xy(free, xy[..., 0], xy[..., 1]) & (green <= .3)
-            drops = top - height > np.maximum(1.2, (top - terrain) / 2)
-            if fit_of(mine) < .7 or (free.sum() > 8 and drops[free].mean() < .4):
-                continue
             window, mask = scene.window(group)
-            bottom, ground = float(scene.terrain[window][mask].min()) - 1, float(np.median(scene.terrain[window][mask]))
-            mine, bodies = risen(mine, partial(planes, group), group, scene, ground, axes, min_feature)
-            name = f"unmapped/{len(solids) + 1}"
-            solids.append(planned(name, "unmapped", mine, bottom, bodies))
-            report.append(dict(id=name, area=group.area, mode="unmapped", parts=len(mine), fit=fit_of(mine), towers=len(bodies)))
-            around, mask = scene.window(group.buffer(MARGIN))
-            covered[around] |= mask
-    return solids, report, covered
+            if not mask.any():
+                continue
+            bottom, ground = foot(scene, window, mask), float(np.median(scene.terrain[window][mask]))
+            mine, again = [part for part in parts if group.contains(part["polygon"].representative_point())], partial(planes, group)
+            mine, bodies = risen(mine, again, group, scene, ground, axes, min_feature)
+            crowns = [body for body in bodies if scene.looks_built(towers.outline(body[0])) < 0]
+            if crowns:
+                bare = without(scene, crowns)
+                mine, bodies = risen(again(bare), again, group, bare, ground, axes, min_feature)
+            if mine:
+                name = f"unmapped/{before + len(solids) + 1}"
+                solids.append(planned(name, "unmapped", mine, bottom, bodies))
+                report.append(dict(id=name, area=group.area, mode="unmapped", parts=len(mine), fit=fit_of(mine), towers=len(bodies)))
+                window, inside = scene.window(group.buffer(MARGIN))
+                covered[window] |= inside
+            for stages, _ in crowns:
+                window, inside = scene.window(towers.outline(stages).buffer(MARGIN))
+                leafy[window] |= inside
+                covered[window] &= ~inside
+    return solids, report, covered, leafy

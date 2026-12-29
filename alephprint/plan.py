@@ -5,12 +5,13 @@ Everything is derived from three print parameters: model width (mm), nozzle (mm)
   min feature  = 2 nozzle widths, converted to metres: smaller details are dropped, not approximated
   tiles        = fewest tiles that fit the bed: equal, but for the cuts that move aside to spare a bridge
 
-Layers: terrain slab (flat bottom) with the water cut in it (water.py), buildings (buildings.py), aqueducts and bridges (structures.py),
-raw relief kept from the mesh where it is none of these, trees.
+Layers: terrain slab (flat bottom) with the water cut in it (water.py), buildings (buildings.py), aqueducts and bridges (structures.py), trees.
 """
 import json
 import math
 from dataclasses import asdict
+from functools import partial
+from itertools import compress
 
 import numpy as np
 import shapely
@@ -19,13 +20,18 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
 from . import bridges, structures, towers
-from .buildings import mapped, on_deck, onto_mesh, unmapped
-from .capture import Map, footprints, outline
-from .scene import Scene
-from .terrain import LOWEST
-
+from .aqueduct import WIDE
+from .buildings import flush, mapped, on_deck, onto_mesh, unmapped
+from .capture import Map, footprints, outline, width
+from .roof import spread
+from .scene import TALLEST, Scene
+from .terrain import LOWEST, indoor, on_ground, planes
 
 MAX_SPAN = 20  # mm that a printer lays in the air between two supports
+VEHICLE = 5.0  # m, no vehicle is higher
+RISE = 0.5  # m over the ground from which something low can be a structure
+FLUSH = 0.3  # the share of its surroundings, as high as it is, from which it is ground: around a roof there is a step everywhere
+LAYER_OF = dict(pedestrian="paths", cycleway="paths", footway="paths", path="paths", track="paths", steps="paths", sidewalk="sidewalks")  # the others are roads
 
 
 def at_least(mask, cells):
@@ -37,6 +43,23 @@ def at_least(mask, cells):
 def rings(polygons):
     """Polygons as plan.json holds them."""
     return [dict(exterior=np.array(g.exterior.coords).tolist(), holes=[np.array(h.coords).tolist() for h in g.interiors]) for g in polygons]
+
+
+def breadth(tags, kind, widths):
+    """The width in metres of a way of OSM of some kind: its own, that of its lanes, or the usual one."""
+    lanes = tags.get("lanes", "")
+    return width(tags, int(lanes) * 3.2 if kind not in LAYER_OF and lanes.isdecimal() else widths[kind])
+
+
+def streets(osm, scene, widths):
+    """The cells on the open streets of OSM: all of them, and those where vehicles pass."""
+    found = np.zeros((2, *scene.heights.shape), bool)
+    for tags, _, xy in osm.ways.values():
+        kind = tags.get("highway")
+        if kind in widths and len(xy) > 1 and tags.get("area") != "yes" and tags.get("footway") not in ("sidewalk", "crossing") and on_ground(tags) and not indoor(tags):
+            window, inside = scene.window(LineString(xy).buffer(breadth(tags, kind, widths) / 2))
+            found[(slice(None), *window)] |= np.array([inside, inside & (kind not in LAYER_OF)])
+    return found
 
 
 def divide(low, high, n, most, through):
@@ -57,7 +80,7 @@ def crowns(tree, height, room, cell, trunk, progress):
     """
     free, found = tree.copy(), []
     while True:
-        progress("Adding relief, roads and trees")
+        progress("Adding roads and trees")
         depth = ndimage.distance_transform_edt(np.pad(free, 1))[1:-1, 1:-1] * cell
         widest = (depth >= 1.5 * trunk) & (depth == ndimage.maximum_filter(depth, size=int(3 * trunk / cell) | 1))
         if not widest.any():
@@ -79,10 +102,13 @@ def make_plan(capture, out, p, log, progress):
     """Write the print plan for the capture into out/print_<tag>/ and return that folder."""
     progress("Rebuilding the buildings")
     scene = Scene(out)
-    dsm, terrain, green, lo, CELL = scene.heights, scene.terrain, scene.green, scene.lo, scene.cell
+    dsm, terrain, green, regular, lo, CELL = scene.heights, scene.terrain, scene.green, scene.regular, scene.lo, scene.cell
     extras = json.loads((out / "extras.json").read_text())
     osm = Map(extras, capture / "map.osm")
-    ndsm = np.where(scene.water, 0, dsm - terrain)  # boats and waves are not printed
+    known = footprints(osm)
+    outlines = onto_mesh(np.array(list(known.values()), dtype=object), scene)
+    towers.let_down(scene, WIDE, outlines)
+    ndsm = np.where(scene.water | ~scene.shown, 0, dsm - terrain)  # boats and waves are not printed, nor what the mesh does not show
     shape = np.array(dsm.shape)
 
     # ---- print parameters -> scale, level of detail, tiles ---------------------------------------------
@@ -116,7 +142,7 @@ def make_plan(capture, out, p, log, progress):
             raise ValueError("the captured area is too narrow to print")
     engrave = dict(roads=p.roads_mm, paths=p.paths_mm, sidewalks=p.sidewalks_mm)
     # The base keeps its minimum thickness under the deepest engraving at the lowest point of the terrain.
-    base_bottom = float(terrain.min() - (p.base_mm + max(engrave.values())) / mm_per_m)
+    base_bottom = float((terrain - scene.raised).min() - (p.base_mm + max(engrave.values())) / mm_per_m)
     base_tag = f"{p.width_mm:g}mm_n{p.nozzle:g}"
     tag = base_tag + ("_ways" + "_".join(f"{n[0]}{v:g}" for n, v in engrave.items() if v > 0) if any(engrave.values()) else "") \
         + ("_crowns" if p.trees == "crowns" else "") + ("_whole" if p.split == "none" else "")
@@ -128,8 +154,7 @@ def make_plan(capture, out, p, log, progress):
         log(f"not split: the model is larger than the bed ({p.bed} mm) and must be cut in the slicer; automatic tiling would use {best[0]} x {best[1]}")
 
     # ---- buildings ------------------------------------------------------------------------------------
-    known = footprints(osm)
-    outlines = structures.beside(measured, onto_mesh(np.array(list(known.values()), dtype=object), scene), scene, LOWEST)
+    outlines = structures.beside(measured, outlines, scene, LOWEST)
     lone = towers.lone(osm.places, outlines, scene, min_feature)
     known, outlines = known | lone, np.append(outlines, list(lone.values()))
     near = area.buffer(.5)  # the border is cut later, across the solids
@@ -143,19 +168,8 @@ def make_plan(capture, out, p, log, progress):
         solid["parts"] = on_deck(solid["parts"], decks[solid["id"]], hidden)
     solids, report, building_mask = solids + [solid for solid in above if solid["parts"]], report + above_report, building_mask | covered
 
-    # ---- raw relief kept from the mesh: structures that OSM does not have -----------------------------------
-    progress("Adding relief, roads and trees")
-    # Built relief has smooth tops, canopies are rough (many dark trees fail the colour test): keep smooth cores
-    # and regrow them by 2 m inside the candidates, so that edges of structures are not lost.
-    rough = ndimage.uniform_filter(np.abs(dsm - ndimage.gaussian_filter(dsm, 2)), size=5)
-    candidates = (ndsm > LOWEST) & ~building_mask
-    core = at_least(ndimage.binary_opening(candidates & (green <= .5) & (rough <= .25), structure=np.ones((3, 3))), 20 / CELL ** 2)
-    relief = ndimage.binary_dilation(core, iterations=int(2 / CELL), mask=candidates & (green <= .5))
-    lab, count = ndimage.label(relief)
-    # Smooth-topped trees (umbrella pines) pass the roughness test: drop components that are partly green as a whole.
-    canopy = np.isin(lab, 1 + np.flatnonzero(ndimage.mean(green, lab, np.arange(1, count + 1)) >= .15))
-    smallest = max(30, (3 * min_feature) ** 2) / CELL ** 2  # cells of raw relief worth printing
-    keep = at_least(relief & ~canopy, smallest)
+    # ---- where something rises that OSM does not have -------------------------------------------------------
+    progress("Rebuilding what OSM does not have")
     # Aqueducts and bridges are modelled apart (structures.py): walls, decks, piers and pylons.
     built, built_report, supports, ground = [], [], [], []
     borders = shapely.union_all([area.boundary, *(box(t["x"][0], t["y"][0], t["x"][1], t["y"][1]).boundary for t in tiles)])
@@ -178,33 +192,84 @@ def make_plan(capture, out, p, log, progress):
     if built:
         window, inside = scene.window(shapely.union_all(ground).buffer(2).intersection(area.buffer(5)))
         modelled[window] = inside
-    keep &= ~modelled
-    # What proves to be a building is modelled like the others; the rest is printed as the mesh shows it.
-    gone = {entry["id"] for entry in report if entry.get("absent")}
-    more, more_report, covered = unmapped(keep, outlines[[name not in gone for name in known]], scene, reach, min_feature, progress)
+
+    def means(label, *values):
+        """The cells of each piece, and the means of some values on them."""
+        size = np.bincount(label.ravel())
+        return size, *(np.bincount(label.ravel(), one.ravel()) / np.maximum(size, 1) for one in values)
+
+    def structures_in(cells, regular, height, least):
+        """Which of the cells where something stands, that high, can be structures of at least so many square metres."""
+        # What is built is regular, most crowns are not: keep the cores that are, and regrow them by 2 m, so that the edges of structures are not
+        # lost. The crowns that are left are told from roofs one by one (buildings.py).
+        core = at_least(ndimage.binary_opening(cells & regular, structure=np.ones((3, 3))), least / 1.5 / CELL ** 2)
+        rises = ndimage.binary_dilation(core, iterations=int(2 / CELL), mask=cells)
+        pieces, _ = ndimage.label(rises)
+        level = rises & (ndimage.maximum_filter(dsm, 3) - ndimage.minimum_filter(dsm, 3) < 2)
+        levels = np.where(spread(pieces, level) == pieces, spread(ndimage.label(level)[0], level), 0)
+        smallest = max(least, (3 * min_feature) ** 2) / CELL ** 2  # cells of a structure worth printing
+        rises = at_least(rises, smallest) & ~modelled
+        # What stands on an open street is a vehicle, or the mesh itself, that fills the narrow ones in the shade of their houses. A roof over
+        # the street, or a house where the map is some metres off, is made of planes, not at the foot of known walls, and higher than vehicles.
+        foot = ndimage.maximum_filter(np.where(building_mask, dsm, -np.inf), int(4 / CELL) + 1) > dsm + 2
+        size, street, lane, even, foot, high = means(levels, *streets(osm, scene, p.widths), plane, foot, height)
+        rises &= ~((levels > 0) & ((street >= .5) & ((even < .6) | (foot >= .5) | (lane >= .5) & (high < VEHICLE)) & (size >= 20 / CELL ** 2))[levels])
+        # A band of cables along the houses, or the roof over an entrance, hangs too. Not a wide thing: that is a filling station.
+        narrow = np.zeros(levels.shape, int)
+        for k, window in enumerate(ndimage.find_objects(levels), 1):
+            if window and size[k] >= 20 / CELL ** 2:
+                part = rises[window] & (levels[window] == k)
+                narrow[window] += k * (part & ~ndimage.binary_opening(part, np.ones((int(WIDE / CELL),) * 2)))
+        size, hung = means(narrow, towers.hanging(scene, narrow > 0, scene.terrain, 4))
+        rises &= ~((narrow > 0) & ((size >= 20 / CELL ** 2) & (hung > .4))[narrow])
+        return at_least(rises, smallest)
+
+    def footprints_of(solids):
+        return [shapely.union_all([Polygon(part["rings"][0], part["rings"][1:]) for part in solid["parts"]]) for solid in solids]
+
+    # What proves to be a building is modelled like the others, what proves to be a tree goes with the trees.
+    gone, plane = {entry["id"] for entry in report if entry.get("absent")}, planes(dsm, CELL)
+    others = [outline for name, outline in zip(known, outlines) if name not in gone]
+    rises = structures_in((ndsm > LOWEST) & ~building_mask & (green <= .5), regular, ndsm, 30)
+    more, more_report, covered, leafy = unmapped(rises, others, scene, reach, min_feature, partial(progress, "Rebuilding what OSM does not have"))
     solids, report, building_mask = solids + more, report + more_report, building_mask | covered
-    relief_mask = at_least(keep & ~covered, smallest)
-    k = max(1, int(round(min_feature / CELL)))
-    if k > 1:  # drop what is thinner than the printable feature
-        relief_mask = ndimage.binary_opening(relief_mask, structure=np.ones((k, k)))
-    for _ in range(10):  # no cells touching only by a corner (keeps the solid manifold)
-        a, b_, c, d = relief_mask[:-1, :-1], relief_mask[1:, :-1], relief_mask[:-1, 1:], relief_mask[1:, 1:]
-        bad = (a & d & ~b_ & ~c) | (b_ & c & ~a & ~d)
-        if not bad.any():
-            break
-        i, j = np.nonzero(bad)
-        relief_mask[i, j] = relief_mask[i + 1, j] = relief_mask[i, j + 1] = relief_mask[i + 1, j + 1] = True
-    lab2, count2 = ndimage.label(relief_mask)
-    relief_stats = dict(components=int(count2), area_m2=float(relief_mask.sum() * CELL * CELL))
+
+    progress("Rebuilding low roofs and terraces")
+    # So are low roofs and terraces, that until now are rises in the ground (terrain.py), but not lawns, nor what goes on as high beside them:
+    # that is ground, and stays a rise, as does what is wide and made of planes. The rest is cars, bushes and heaps, and is not printed.
+    low = (scene.raised > RISE) & ~modelled
+    if low.any():
+        scene.terrain, (stands, goes_on) = terrain - scene.raised, np.zeros((2, *shape), bool)
+        height, (label, _) = dsm - scene.terrain, ndimage.label(low)
+        bare = low & (means(label, green > .3)[1] < .5)[label]
+        # The ground fades into them: their edges are up to 2 m farther, where the mesh is not higher than they are.
+        top = ndimage.maximum_filter(np.where(bare, dsm, -np.inf), int(4 / CELL) + 1) + RISE
+        bare = ndimage.binary_dilation(bare, iterations=int(2 / CELL), mask=bare | (height > RISE) & (dsm < top) & (green <= .5) & ~modelled)
+        rises, others = structures_in(bare, plane, height, 10), others + footprints_of(more)
+        more, more_report, _, _ = unmapped(rises, others, scene, reach, min_feature, partial(progress, "Rebuilding low roofs and terraces"), RISE, len(more))
+        shapes = footprints_of(more)
+        beside = shapely.STRtree(others + shapes)
+        kept = [flush(one, shapely.union_all([other for other in beside.geometries[beside.query(one.buffer(3))] if other is not one]), scene) < FLUSH for one in shapes]
+        for one, stood in zip(shapes, kept):
+            window, inside = scene.window(one)
+            (stands if stood else goes_on)[window] |= inside
+        solids, report, building_mask = solids + [*compress(more, kept)], report + [*compress(more_report, kept)], building_mask | stands
+        rest = ndimage.binary_opening(low & ~stands, np.ones((3, 3)))
+        label, _ = ndimage.label(rest)
+        size, even = means(label, plane)
+        rest &= ((size >= 40 / CELL ** 2) & (even >= .5))[label]
+        rest |= ndimage.binary_dilation(goes_on & low, iterations=int(2 / CELL), mask=low & ~stands)
+        lower = ndimage.binary_dilation(low & ~rest, iterations=int(1 / CELL)) & ~rest
+        terrain = scene.terrain = terrain - scene.raised * ndimage.gaussian_filter(lower.astype(float), sigma=.5 / CELL)
+        ndsm = np.where(scene.water | ~scene.shown, 0, dsm - terrain)
 
     # ---- ways from OSM: bands to engrave in the terrain, in three layers with their own depth ------------------------
-    progress("Adding relief, roads and trees")
+    progress("Adding roads and trees")
     # roads     = carriageways (highway = secondary ... service)
     # paths     = footpaths, cycleways, steps, pedestrian streets and squares
     # sidewalks = footways tagged footway=sidewalk (only those drawn in OSM; sidewalks noted as a tag on a road are not drawn)
     # Widths are those of the options unless OSM gives width or lanes; a band is never narrower than the printable feature.
     way_width = p.widths
-    LAYER_OF = dict(pedestrian="paths", cycleway="paths", footway="paths", path="paths", track="paths", steps="paths", sidewalk="sidewalks")
     ways, way_stats = [], {}
     if any(engrave.values()):
         bands = dict(roads=[], paths=[], sidewalks=[])
@@ -222,12 +287,8 @@ def make_plan(capture, out, p, log, progress):
             if tags.get("area") == "yes" and len(xy) >= 4 and np.allclose(xy[0], xy[-1]):
                 band = Polygon(xy).buffer(0)
             else:
-                try:
-                    width = float(tags["width"])
-                except (KeyError, ValueError):
-                    width = float(tags["lanes"]) * 3.2 if layer == "roads" and tags.get("lanes", "").isdigit() else way_width[kind]
                 line = LineString(xy).difference(raised)  # a deck is on the bridge, not on the ground
-                band = line.buffer(max(width, min_feature) / 2, cap_style="round", join_style="round")
+                band = line.buffer(max(breadth(tags, kind, way_width), min_feature) / 2, cap_style="round", join_style="round")
             if band.intersects(area):
                 bands[layer].append(band)
                 counts[layer][kind] = counts[layer].get(kind, 0) + 1
@@ -243,22 +304,22 @@ def make_plan(capture, out, p, log, progress):
             way_stats[layer] = dict(depth_mm=engrave[layer], ways=counts[layer], area_m2=float(sum(g.area for g in polys)))
 
     # ---- trees -> trunks, with their crowns if asked ---------------------------------------------------------
-    progress("Adding relief, roads and trees")
+    progress("Adding roads and trees")
     trunks = []
     if p.trees != "none":
         diameter_mm = max(2.0, 5 * p.nozzle)
         spacing = max(5.0, 2.5 * diameter_mm / mm_per_m)
         smooth = ndimage.gaussian_filter(ndsm, sigma=1 / CELL)
-        tree = (ndsm > 3) & ~building_mask & ~modelled & ~ndimage.binary_dilation(relief_mask, iterations=2) & ((green > .5) | (rough > .25) | canopy)
+        tree = (ndsm > 3) & (ndsm < TALLEST) & ~building_mask & ~modelled & ((green > .5) | ~regular | leafy)
         tree = ndimage.binary_opening(tree, structure=np.ones((5, 5)))
         peaks = (ndimage.maximum_filter(smooth, size=int(spacing / CELL) | 1) == smooth) & tree
         inner_area = area.buffer(-1)
         radius, flare = diameter_mm / mm_per_m / 2, p.trunk_flare_mm / mm_per_m / 2
         whole = p.trees == "crowns"
-        room = ndimage.distance_transform_edt(~(building_mask | modelled | relief_mask)) * CELL
+        room = ndimage.distance_transform_edt(~(building_mask | modelled)) * CELL
         for i, j, h, wide in crowns(tree, smooth, room, CELL, radius, progress) if whole else [(i, j, float(smooth[i, j]), 0) for i, j in zip(*np.nonzero(peaks))]:
             x, y = lo + (np.array([i, j]) + .5) * CELL
-            if not shapely.contains_xy(inner_area, x, y) or (1 if whole else .55) * h * mm_per_m < 2.0:
+            if not shapely.contains_xy(inner_area, x, y) or (1 if whole else .55) * h * mm_per_m < 2.0 or green[i, j] <= .5 and towers.hangs(scene, (slice(i, i + 1), slice(j, j + 1)), terrain[i:i + 1, j:j + 1], .5, 3.5).any():
                 continue
             # A cone, wider at the ground where a touch breaks a cylinder; the buried metre continues the same slope.
             ground, top = float(terrain[i, j]), float(terrain[i, j] + .55 * h)
@@ -270,18 +331,18 @@ def make_plan(capture, out, p, log, progress):
                 trunks[-1].update(z1=widest, crown=dict(radius=wide, z0=widest - wide, z1=widest, z2=ground + h))
 
     # ---- fields for fuse.py ------------------------------------------------------------------------------
-    progress("Adding relief, roads and trees")
+    progress("Adding roads and trees")
     step = int(np.clip(round(detail / CELL), 1, 8))  # height-field step in raster cells: about one nozzle width, 0.5 m at best
     water = scene.shore.intersection(area.buffer(5))
     for side in (min_feature / 2, -min_feature / 2):  # what is narrower than the printable feature goes: piers, then channels
         water = water.buffer(side, join_style="mitre").buffer(-side, join_style="mitre")
     folder.mkdir(exist_ok=True)
     (folder / "build.json").unlink(missing_ok=True)  # not a finished model any more: the process may be killed at any point from here
-    np.savez_compressed(folder / "fields.npz", terrain=terrain, relief_mask=relief_mask, relief_top=scene.top, water=scene.water, field_step=step, lo=lo, cell=CELL)
+    np.savez_compressed(folder / "fields.npz", terrain=terrain, water=scene.water, field_step=step, lo=lo, cell=CELL)
     modes = {m: sum(r["mode"] == m for r in report) for m in ("roof", "block", "skipped", "unmapped")}
     summary = dict(params=asdict(p), scale=1000 / mm_per_m, mm_per_m=mm_per_m, min_feature_m=min_feature, model_mm=size_mm.tolist(), tiles_x=nx, tiles_y=ny,
                    tile_mm=tile_mm, buildings=modes, balconies=sum(r.get("balconies", 0) for r in report), towers=sum(r.get("towers", 0) for r in report),
-                   trunks=len(trunks), structures=built_report, supports_mm=supports, ways=way_stats, trunk_diameter_mm=max(2.0, 5 * p.nozzle), relief=relief_stats, height_field_step_m=step * CELL,
+                   trunks=len(trunks), structures=built_report, supports_mm=supports, ways=way_stats, trunk_diameter_mm=max(2.0, 5 * p.nozzle), height_field_step_m=step * CELL,
                    terrain_relief_m=float(terrain.max() - terrain.min()))
     polygons = None if ring is None else [np.array(g.exterior.coords).tolist() for g in getattr(area, "geoms", [area])]
     (folder / "plan.tmp").write_text(json.dumps(dict(summary=summary, extent=[x0, y0, x1, y1], outline=polygons, base_bottom=base_bottom, tiles=tiles, solids=solids,

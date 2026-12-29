@@ -144,7 +144,7 @@ select { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-
       <p id="busyTitle">Sto generando il modello</p>
       <p id="stage"></p>
       <div class="track"><div id="bar"></div></div>
-      <p class="hint" style="margin-top:10px">Tempo trascorso <span id="elapsed">0:00</span>. Con una larghezza o un ugello nuovi servono alcuni minuti; cambiando solo le altre opzioni, meno di uno. Puoi lasciare aperta la pagina.</p>
+      <p class="hint" style="margin-top:10px">Tempo trascorso: <span id="elapsed"></span>, su circa <span id="expected"></span>. Puoi lasciare aperta la pagina.</p>
     </div>
   </div>
   <div class="bar top">
@@ -206,6 +206,8 @@ for (const r of document.getElementsByName("trees")) r.addEventListener("change"
 
 function setStatus(text, error) { $("status").textContent = text; $("status").className = error ? "error" : ""; }
 
+const duration = s => s < 60 ? s + " s" : Math.floor(s / 60) + " min " + s % 60 + " s";
+
 function showState(s) {
   if (shownCapture !== s.capture) { shownCapture = s.capture; $("capture").value = s.capture || ""; }
   running = s.running;
@@ -220,7 +222,8 @@ function showState(s) {
     $("stage").textContent = s.cancelling ? "Un attimo" : s.stage;
     $("bar").classList.toggle("unknown", s.fraction == null);
     $("bar").style.width = s.fraction == null ? "" : Math.max(2, s.fraction * 100) + "%";
-    $("elapsed").textContent = Math.floor(s.seconds / 60) + ":" + String(s.seconds % 60).padStart(2, "0");
+    $("elapsed").textContent = duration(s.seconds);
+    $("expected").textContent = Math.max(1, Math.round(s.expected / 60)) + " min";
   }
   $("log").textContent = s.log.join("\n");
   $("log").scrollTop = $("log").scrollHeight;
@@ -245,7 +248,7 @@ async function watch(was) {
       if (was && !s.running) {
         if (s.error) setStatus("Errore: " + s.error, true);
         else if (s.cancelled) setStatus("Calcolo interrotto.");
-        else if (s.last) { await loadRun(s.last); setStatus("Modello pronto."); }
+        else if (s.last) { await loadRun(s.last); setStatus(`Modello pronto in ${duration(s.seconds)}.`); }
       }
       was = s.running;
     } catch (e) { setStatus("Il programma non risponde: forse è stato chiuso.", true); }

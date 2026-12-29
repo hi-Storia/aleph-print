@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import Params, build, closed
+from . import Params, build, closed, phases
 
 PAGE, VIEWER = Path(__file__).with_name("ui.html"), Path(__file__).with_name("viewer.js")
 # What the build says it is doing -> what the page says.
@@ -21,7 +21,8 @@ STAGES = {"Reading the 3D mesh": "Leggo la mesh 3D", "Mapping terrain and vegeta
           "Measuring bridges and aqueducts": "Misuro ponti e acquedotti",
           "Rebuilding the buildings": "Ricostruisco gli edifici",
           "Rebuilding what OSM does not have": "Ricostruisco ciò che OSM non ha",
-          "Adding relief, roads and trees": "Preparo rilievi, strade e alberi", "Building the solids": "Costruisco i solidi",
+          "Rebuilding low roofs and terraces": "Ricostruisco tetti bassi e terrazze",
+          "Adding roads and trees": "Preparo strade e alberi", "Building the solids": "Costruisco i solidi",
           "Fusing and checking the pieces": "Costruisco e verifico i pezzi"}
 
 
@@ -53,7 +54,7 @@ class Studio:
         self.capture = None
         self.log, self.running, self.error, self.last = [], False, None, None
         self.cancel = self.cancelled = False
-        self.stage, self.fraction, self.started = "", None, 0.0
+        self.stage, self.fraction, self.started, self.ended, self.expected = "", None, 0.0, 0.0, 0.0
         self.process = None
         self.lock = threading.Lock()
         if capture:
@@ -105,6 +106,7 @@ class Studio:
             if self.running:
                 raise ValueError("un modello è già in costruzione")
             params = Params(**{f.name: f.type(body[f.name]) for f in fields(Params) if f.name in body})
+            self.expected = sum(phases(self.capture, self.capture / "print").values())
             self.running, self.error, self.log, self.last = True, None, [], None
             self.cancel = self.cancelled = False
             self.process = None
@@ -139,7 +141,7 @@ class Studio:
             self.last = result[1]
         else:
             self.error = result[1] if result else "il calcolo si è chiuso senza spiegazioni"
-        self.running = False
+        self.ended, self.running = time.time(), False
 
     def stop(self):
         """Kill the build. Nothing half-written counts: caches and plans are renamed into place, build.json comes last."""
@@ -151,7 +153,7 @@ class Studio:
     def state(self):
         return dict(capture=str(self.capture) if self.capture else None, defaults=asdict(Params()), running=self.running, error=self.error,
                     last=self.last, log=self.log[-200:], runs=self.runs(), stage=self.stage, fraction=self.fraction,
-                    seconds=int(time.time() - self.started) if self.running else 0, cancelling=self.running and self.cancel, cancelled=self.cancelled)
+                    seconds=int((time.time() if self.running else self.ended) - self.started), expected=self.expected, cancelling=self.running and self.cancel, cancelled=self.cancelled)
 
 
 def handler(studio):

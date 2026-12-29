@@ -247,7 +247,7 @@ def fuse(folder, log, progress):
         # At large scales the buried foot of a part is deeper than the base: the bottom of the model stays flat.
         ready.append((man.trim_by_plane([0, 0, 1], 0) if man.bounding_box()[2] < 0 else man, b))
 
-    # ---- one height field: terrain + raw relief --------------------------------------------------------------------
+    # ---- one height field: the terrain --------------------------------------------------------------------
     step = int(F["field_step"])
 
     def heights(field):
@@ -265,8 +265,6 @@ def fuse(folder, log, progress):
         land, level = (ndimage.maximum_filter(np.where(cells, H, -np.inf), size) for cells in (~water, water))
         land = np.where(np.isfinite(land), np.maximum(land, H + .05), H + 1)
         H, level = np.where(water, land, H), np.where(water, H, level)
-    mask = F["relief_mask"]
-    H[mask] = np.maximum(H[mask], F["relief_top"][mask])
     hcell = cell * step
     HC = heights(H)
     zmax = float(HC.max()) + 200

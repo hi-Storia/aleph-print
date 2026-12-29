@@ -74,14 +74,13 @@ def joined(lines):
     return shapely.get_parts(shapely.line_merge(shapely.union_all([*lines, *links]))) if lines else []
 
 
-def stands(solid, base, ground):
-    """Whether a wall that OSM does not have comes down to the ground at places far apart, each time in one long piece from the top: a crane
-    does only at its mast, whatever is below its jib or at the ends of it."""
-    label, at = ndimage.label(solid)[0], np.arange(solid.shape[1])
-    low, high = solid.argmax(axis=0), len(solid) - 1 - solid[::-1].argmax(axis=0)
-    long = np.array([False] + [(columns.stop - columns.start) * CELL > LONG / 2 for _, columns in ndimage.find_objects(label)])
-    down = np.flatnonzero(long[label[low, at]] & (label[low, at] == label[high, at]) & (base + low * CELL < ground + 3))
-    return len(down) > 0 and (down[-1] - down[0]) * CELL > LONG
+def stands(solid, both, base, ground):
+    """Whether a wall that OSM does not have shows both its faces from the top down to the ground at places far apart: a crane does only at
+    its mast, whatever is below its jib or at the ends of it, and the cables along a street nowhere, whatever stands behind them."""
+    body = (base + np.arange(len(solid))[:, None] * CELL > ground) & np.logical_or.accumulate(solid[::-1])[::-1]
+    tall = body.sum(axis=0)
+    down = np.flatnonzero((tall * CELL > 3) & ((both & body).sum(axis=0) > .6 * tall))
+    return len(down) > 0 and (down[-1] - down[0]) * CELL > LONG / 2
 
 
 def buried(tags):

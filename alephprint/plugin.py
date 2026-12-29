@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from alephgeo.plugins import Plugin, Result
 
-from . import Params, build, closed
+from . import Params, build, closed, phases
 from .params import Options
 
 
@@ -53,4 +53,4 @@ def write_preview(folder, plan):
     (folder / "preview.html").write_text(page, encoding="utf-8")
 
 
-plugin = Plugin("3D print", "Make STL files to print the area in 3D, from its 3D mesh and OSM map", run, Options, needs=("mesh", "osm"))
+plugin = Plugin("3D print", "Make STL files to print the area in 3D, from its 3D mesh and OSM map", run, Options, needs=("mesh", "osm"), phases=phases)

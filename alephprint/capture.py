@@ -127,6 +127,15 @@ class Map:
         return [way.ring for way in ways if way.ring is not None] + [np.array(polygon.exterior.coords) for polygon in shapely.get_parts(shapely.polygonize(pieces))]
 
 
+def width(tags, usual):
+    """The width in metres that OSM gives to a way, or the usual one where there is none or it cannot be true."""
+    try:
+        found = float(tags["width"])
+    except (KeyError, ValueError):
+        return usual
+    return found if 0 < found < 100 else usual
+
+
 # Values of man_made for what stands up like a building, also where OSM does not say that it is one.
 TALL = {"beacon", "campanile", "chimney", "column", "communications_tower", "dovecote", "gasometer", "kiln", "lighthouse", "minaret", "obelisk",
         "observatory", "silo", "storage_tank", "stupa", "tower", "water_tower", "windmill"}

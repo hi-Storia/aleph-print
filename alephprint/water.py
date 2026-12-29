@@ -13,7 +13,7 @@ import numpy as np
 import shapely
 from scipy import ndimage
 
-from .capture import Map, osm_buildings, outline
+from .capture import Map, osm_buildings, outline, width
 from .terrain import bare, sheet, walked
 
 RISE = .4    # metres above the water from which the mesh shows land
@@ -61,23 +61,19 @@ def level(xy, z, known, flat):
     follow (a river)."""
     plane = np.array([np.median(z[known]), 0, 0])
     if not flat:
-        A = np.column_stack((np.ones(len(z)), xy - xy[known].mean(axis=0)))
+        A = np.column_stack((np.ones(len(z)), xy - xy[known].mean(axis=0)))  # einsum: with @ the last digit would depend on the number of threads
         for _ in range(30):  # least absolute deviations: what sinks or stands out does not bend it
-            weight = known / np.maximum(np.abs(z - A @ plane), .05)
-            plane = np.linalg.solve(A.T * weight @ A, A.T * weight @ z)
-        return A @ plane
+            weight = known / np.maximum(np.abs(z - np.einsum("ij,j", A, plane)), .05)
+            plane = np.linalg.solve(np.einsum("ij,i,ik", A, weight, A), np.einsum("ij,i,i", A, weight, z))
+        return np.einsum("ij,j", A, plane)
     return np.full(len(z), plane[0])
 
 
 def piers(osm):
     """The piers of OSM: where the mesh shows how high they are (along the middle), and their outline."""
     for i in tagged(osm, "man_made", "pier"):
-        try:
-            width = float(osm.ways[i].tags["width"])
-        except (KeyError, ValueError):
-            width = PIER
         for shape in shapes(osm, [i]):
-            yield (shape.buffer(.75), shape.buffer(width / 2, cap_style="flat")) if shape.geom_type == "LineString" else (shape, shape)
+            yield (shape.buffer(.75), shape.buffer(width(osm.ways[i].tags, PIER) / 2, cap_style="flat")) if shape.geom_type == "LineString" else (shape, shape)
 
 
 def smooth_spikes(surface, size):
@@ -92,7 +88,8 @@ def smooth_spikes(surface, size):
 
 
 def ground(capture, out, grid, log, progress):
-    """Write out/terrain.npz: the bare terrain, water included, which cells are water, and its outline (shore)."""
+    """Write out/terrain.npz: the bare terrain, water included, how much of it is what stands there (raised), which cells are water, and its
+    outline (shore)."""
     cell, size, tick = grid.cell, np.array(grid.heights.shape) * grid.cell, partial(progress, "Mapping terrain and vegetation")
     extras = json.loads((out / "extras.json").read_text())
     osm, border, known = Map(extras, capture / "map.osm"), outline(capture, extras), np.zeros(grid.heights.shape, bool)
@@ -159,7 +156,7 @@ def ground(capture, out, grid, log, progress):
     tick()
     # A block of houses may be wider than that filter: the ground under them is like that beside them.
     terrain = sheet(terrain, ~ndimage.binary_dilation(roofs, iterations=round(2 / cell)))
-    terrain = walked(osm, grid, calm, lowest, terrain, water | ~known, built, [shape for _, shape in buildings], tick)
+    terrain, raised = walked(osm, grid, calm, lowest, terrain, water | ~known, built, [shape for _, shape in buildings], tick)
     tick()
     # Beaches and breakwaters are not for that filter: a small one takes away what stands on them.
     if land.any():
@@ -187,6 +184,7 @@ def ground(capture, out, grid, log, progress):
                 terrain[window][inside], water[window][inside] = z, False
                 shore = shore.difference(pier)
     tick()
-    np.savez_compressed(out / "terrain.tmp.npz", terrain=terrain, water=water, shore=np.frombuffer(shapely.to_wkb(shore), np.uint8))
+    raised = np.where(land | water | (raised < .01), 0, raised).astype(np.float32)
+    np.savez_compressed(out / "terrain.tmp.npz", terrain=terrain, raised=raised, water=water, shore=np.frombuffer(shapely.to_wkb(shore), np.uint8))
     (out / "terrain.tmp.npz").replace(out / "terrain.npz")
     log("terrain z range", terrain.min().round(2), terrain.max().round(2), "ndsm p99", np.percentile(surface - terrain, 99).round(1))
