@@ -3,6 +3,8 @@ name = "alephprint"
 version = "0.1.0"
 description = "3D-printable model (STL) of an Aleph capture"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["numpy", "scipy", "shapely>=2.1", "pillow", "manifold3d>=3.5,<4"]
 
@@ -13,7 +15,7 @@ alephprint = "alephprint.__main__:main"
 print = "alephprint.plugin:plugin"
 
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

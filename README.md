@@ -6,7 +6,7 @@ It works as a plugin of Aleph or on its own. Everything runs on your computer, w
 
 ## With Aleph
 
-You need an Aleph that supports plugins. Install alephprint in the same environment:
+Use the [Aleph fork with plugin support](https://github.com/colarelli/Aleph). Install alephprint in the same environment:
 
 ```sh
 python -m pip install ./aleph-print
@@ -47,3 +47,7 @@ alephprint CAPTURE --width-mm 640       # command line
 - It needs a place that Google shows in 3D. Where its mesh is flat, the buildings are left out: the result tells you how many, and warns you if they are more than those that it has.
 - Some things do not look right yet: vaults and sails, like those of the Sydney Opera House, come out as flat facets; arched passages under a building are filled; roof gardens, lawns on a terrace and pale green roofs may be taken for trees; vehicles parked off the streets come out as small blocks; and dark courtyards and narrow alleys may be partly filled.
 - The 3D mesh is © Google and the map is © OpenStreetMap contributors: the [licenses in Aleph's README](https://github.com/Belluxx/Aleph#readme) also apply to what you make from them.
+
+## License
+
+Aleph Print is available under the [MIT License](LICENSE). Captured data and third-party dependencies retain their own terms.

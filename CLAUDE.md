@@ -1,5 +1,9 @@
 # alephprint — dalla cattura Aleph al modello stampabile in 3D
 
+## Git
+
+Segui le regole Git in `AGENTS.md`. Lavora su `develop`, solo locale e senza upstream. Pubblica solo `main` su `origin` con autorizzazione esplicita. Conserva `aleph-plugin` solo in locale.
+
 ## Scopo
 
 Trasformare una cattura Aleph (`mesh.glb` fotogrammetrico di Google Earth + `map.osm`) in un modello urbano stampabile in 3D con FDM: edifici geometricamente regolari, terreno con base piana, elementi storici leggibili, file STL chiusi. Il contesto d'uso è didattico (progetto Hi-Storia, stampa in classe): chi lo usa non è uno sviluppatore. Le texture non interessano.
@@ -11,7 +15,7 @@ Deve valere in qualsiasi luogo della Terra: nel codice non ci sono nomi, coordin
 ## Direzione
 
 - **Standalone**: deve funzionare per chi non ha Blender, bash o Python installati. Blender non è una dipendenza e non deve tornarlo.
-- **Plugin di Aleph**: fatto. Il sistema di plugin sta nel ramo `plugins` del fork https://github.com/colarelli/Aleph (clone in `D:\pyforge\Aleph`, guida in `docs/plugins.md`); la richiesta di pull al progetto originale la fa l'utente a mano. Il collegamento è l'entry point `alephgeo.plugins` di `pyproject.toml`, che porta a `plugin.py`: da lì Aleph ricava il comando `alephgeo print CATTURA` e la schermata "3D print" della dashboard. Il resto del pacchetto non importa Aleph.
+- **Plugin di Aleph**: fatto. Il sistema di plugin sta nel ramo `main` del fork https://github.com/colarelli/Aleph (clone in `D:\pyforge\Aleph`, guida in `docs/plugins.md`); la richiesta di pull al progetto originale la fa l'utente a mano. Il collegamento è l'entry point `alephgeo.plugins` di `pyproject.toml`, che porta a `plugin.py`: da lì Aleph ricava il comando `alephgeo print CATTURA` e la schermata "3D print" della dashboard. Il resto del pacchetto non importa Aleph.
 - **Eseguibile**: fatto con PyInstaller in modalità cartella (vedi "Eseguibile"). Manca un installatore o uno zip da distribuire.
 
 ## Origine
@@ -380,4 +384,4 @@ Con i parametri predefiniti tutti i pezzi di tutte e ventisei sono chiusi. Ogni 
 - Le incisioni (0,16–0,32 mm) si vedono poco nell'anteprima.
 - La finestra di scelta della cartella (tkinter, processo a parte) è verificata fino all'apertura, non con una scelta reale.
 - L'eseguibile in `dist\` è precedente al plugin e a queste modifiche: va ricostruito. La costruzione è stata provata in una cartella temporanea, con riga di comando, pagina e interruzione.
-- Repository git locale, senza remoto: per citarlo nella richiesta di pull ad Aleph va pubblicato. Non ci sono test: la verifica è il confronto delle impronte e, per le arcate, `check_openings.py`.
+- Repository pubblico https://github.com/colarelli/aleph-print. Non ci sono test: la verifica è il confronto delle impronte e, per le arcate, `check_openings.py`.
