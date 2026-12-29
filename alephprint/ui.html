@@ -37,7 +37,8 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); width: 16
 .unit span { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 12px; pointer-events: none; }
 button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--muted); }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; padding: 9px 12px; width: 100%; }
+#build { width: 100%; padding: 9px 12px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 button:disabled { opacity: .55; cursor: default; }
 .capture { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
 .capture button:first-of-type { grid-column: 1 / -1; text-align: left; }
@@ -55,6 +56,8 @@ button.primary.stop { background: var(--panel); color: var(--bad); border-color:
 #elapsed { font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) { .spinner, #bar.unknown { animation-duration: 6s; } }
 details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+#ready { margin: 0 0 8px; }
+#undo { width: 100%; margin-top: 6px; }
 #status { font-size: 13px; min-height: 20px; }
 #status.error { color: var(--bad); }
 pre { margin: 6px 0 0; max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, Consolas, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 6px; white-space: pre-wrap; word-break: break-word; }
@@ -135,7 +138,9 @@ select { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-
   </fieldset>
 
   <section>
+    <p id="ready" hidden><span class="dot"></span>Modello pronto con queste opzioni</p>
     <button class="primary" id="build">Genera modello</button>
+    <button id="undo" hidden>Annulla le modifiche</button>
     <p id="status"></p>
     <details id="logBox"><summary>Dettagli del calcolo</summary><pre id="log"></pre></details>
   </section>
@@ -176,7 +181,7 @@ $("widths").innerHTML = Object.entries(WIDTHS).map(([kind, label]) =>
 const NUMBERS = ["width_mm", "nozzle", "base_mm", "margin_mm", "trunk_flare_mm", ...Object.keys(WIDTHS).map(kind => kind + "_width")], TEXTS = ["bed"], WAYS = ["roads", "paths", "sidewalks"];
 const CHOICES = {split: "auto", trees: "trunks"};
 const WAY_DEPTH = {roads: 0.32, paths: 0.16, sidewalks: 0.16};
-let current = null, running = false, shownCapture;
+let current = null, running = false, cancelling = false, defaults = {}, shownCapture;
 
 async function api(path, body) {
   const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
@@ -210,17 +215,29 @@ function readForm() {
 for (const k of WAYS) $(k + "_on").addEventListener("change", e => { $(k + "_mm").disabled = !e.target.checked; });
 for (const r of document.getElementsByName("trees")) r.addEventListener("change", () => { $("trunk_flare_mm").disabled = r.value === "none"; });
 
+// The button stands out only when there is something new to make.
+function showBuild() {
+  const made = current && optionsOf(current), form = readForm();
+  const changed = !!made && Object.keys(form).some(k => form[k] !== made[k]), ready = !!made && !changed && !running;
+  $("ready").hidden = !ready;
+  $("undo").hidden = running || !changed;
+  $("build").textContent = cancelling ? "Interrompo …" : running ? "Interrompi" : ready ? "Genera di nuovo"
+    : changed ? "Genera con le nuove opzioni" : "Genera modello";
+  $("build").classList.toggle("primary", !ready);
+  $("build").classList.toggle("stop", running);
+}
+const optionsOf = run => ({...defaults, ...run.summary.params});  // older models lack the options added since
+
 function setStatus(text, error) { $("status").textContent = text; $("status").className = error ? "error" : ""; }
 
 const duration = s => s < 60 ? s + " s" : Math.floor(s / 60) + " min " + s % 60 + " s";
 
 function showState(s) {
   if (shownCapture !== s.capture) { shownCapture = s.capture; $("capture").value = s.capture || ""; }
-  running = s.running;
-  $("build").disabled = !s.capture || s.cancelling;
-  $("build").textContent = s.cancelling ? "Interrompo …" : s.running ? "Interrompi" : "Genera modello";
-  $("build").classList.toggle("stop", s.running);
+  ({running, cancelling, defaults} = s);
   if (s.running && !$("options").disabled) fillForm(s.params);  // the build may have started from another tab
+  $("build").disabled = !s.capture || s.cancelling;
+  showBuild();
   for (const id of ["browse", "openCapture", "capture", "runs", "options"]) $(id).disabled = s.running;
   $("busy").hidden = !s.running;
   document.title = s.running ? (s.fraction == null ? "… " : Math.round(s.fraction * 100) + "% ") + "Aleph Print" : "Aleph Print";
@@ -276,10 +293,14 @@ async function openCapture(request) {
     $("capture").value = s.capture || "";
     if ((s.capture || "") === before && current) return;  // dialog closed without choosing
     setStatus("");
+    current = null;
     clearModel();
+    showBuild();
     if (s.runs.length) await loadRun(s.runs[0], true);
   } catch (e) { setStatus(e.message, true); }
 }
+$("options").addEventListener("input", showBuild);
+$("undo").addEventListener("click", () => { fillForm(optionsOf(current)); showBuild(); });
 $("openCapture").addEventListener("click", () => openCapture(api("/api/capture", {path: $("capture").value})));
 $("browse").addEventListener("click", () => { setStatus("Scegli la cartella nella finestra che si è aperta …"); openCapture(api("/api/browse", {})).then(() => { if ($("status").textContent.startsWith("Scegli")) setStatus(""); }); });
 $("capture").addEventListener("keydown", e => { if (e.key === "Enter") $("openCapture").click(); });
@@ -294,7 +315,6 @@ if (!viewer) $("empty").textContent = "Questo browser non supporta WebGL2: l'ant
 
 function clearModel() {
   viewer?.show([]);
-  current = null;
   for (const id of ["info", "explodeBox", "fit", "openFolder"]) $(id).hidden = true;
   $("tiles").innerHTML = "";
   $("empty").hidden = false;
@@ -303,7 +323,9 @@ function clearModel() {
 async function loadRun(name, fill) {
   try {
     const run = await api("/api/run?name=" + encodeURIComponent(name));
-    if (fill) fillForm(run.summary.params);
+    if (fill) fillForm(optionsOf(run));
+    current = run;
+    showBuild();
     setStatus("Carico l'anteprima …");
     const loaded = viewer ? await Promise.all(run.tiles.map(async tile => {
       const data = new DataView(await (await fetch(`/stl/${encodeURIComponent(name)}/${tile.name}.stl`)).arrayBuffer());
@@ -312,7 +334,6 @@ async function loadRun(name, fill) {
       return pos;
     })) : [];
     clearModel();
-    current = run;
     showRun(run);
     viewer?.show(loaded.map((triangles, i) => ({name: run.tiles[i].name, triangles, offset: run.tiles[i].offset, size: run.tiles[i].size_mm})));
     setStatus("");
